@@ -1,0 +1,7 @@
+dist/
+build/
+*.user
+*.pdb
+*.exe
+*.zip
+.vs/

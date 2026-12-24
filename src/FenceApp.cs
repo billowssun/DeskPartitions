@@ -1,0 +1,1723 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.VisualBasic;
+using Microsoft.Win32;
+
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyProduct("DeskPartitions")]
+[assembly: System.Reflection.AssemblyTitle("桌面分区")]
+
+namespace DesktopFences
+{
+    static class Native
+    {
+        public const uint ShgfiIcon = 0x100;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct ShFileInfo
+        {
+            public IntPtr hIcon;
+            public int iIcon;
+            public uint dwAttributes;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szDisplayName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)]
+            public string szTypeName;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr SHGetFileInfo(string path, uint attr, ref ShFileInfo info, uint cb, uint flags);
+
+        [DllImport("user32.dll")]
+        public static extern bool DestroyIcon(IntPtr hIcon);
+
+        [DllImport("shell32.dll")]
+        public static extern void SHChangeNotify(uint eventId, uint flags, IntPtr item1, IntPtr item2);
+    }
+
+    [DataContract]
+    public class FrameModel
+    {
+        [DataMember] public string Id;
+        [DataMember] public string Name;
+        [DataMember] public int X;
+        [DataMember] public int Y;
+        [DataMember] public int ManualWidth;
+        [DataMember] public int ManualHeight;
+        [DataMember] public int Alignment;
+    }
+
+    [DataContract]
+    public class AppConfig
+    {
+        [DataMember] public bool Autostart;
+        [DataMember] public bool Topmost;
+        [DataMember] public string Color;
+        [DataMember] public int Opacity;
+        [DataMember] public bool ToldTray;
+        [DataMember] public List<FrameModel> Frames;
+        [DataMember] public List<IconSpot> Positions;
+
+        public static AppConfig CreateDefault()
+        {
+            AppConfig cfg = new AppConfig();
+            cfg.Autostart = false;
+            cfg.Topmost = true;
+            cfg.Color = "#F4F1EA";
+            cfg.Opacity = 96;
+            cfg.ToldTray = false;
+            cfg.Frames = new List<FrameModel>();
+            return cfg;
+        }
+    }
+
+    static class Store
+    {
+        public static string Root()
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "桌面分区");
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+
+        public static string ConfigPath()
+        {
+            return Path.Combine(Root(), "config.json");
+        }
+
+        public static string FrameFolder(string id)
+        {
+            string dir = Path.Combine(Root(), "frames", id);
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+
+        static AppConfig ReadConfig(string path)
+        {
+            var ser=new DataContractJsonSerializer(typeof(AppConfig));
+            using(var fs=File.OpenRead(path)){
+                var cfg=(AppConfig)ser.ReadObject(fs);
+                if(cfg==null||cfg.Frames==null)throw new InvalidDataException();
+                foreach(var f in cfg.Frames){
+                    Guid id;
+                    if(f==null||!Guid.TryParseExact(f.Id,"N",out id))throw new InvalidDataException();
+                    if(string.IsNullOrWhiteSpace(f.Name))f.Name="未命名分区";
+                    if(f.Alignment<0||f.Alignment>8)f.Alignment=0;
+                }
+                cfg.Color=Files.ToHex(Files.Parse(cfg.Color,Color.FromArgb(244,241,234)));
+                if(cfg.Opacity<60||cfg.Opacity>100)cfg.Opacity=96;
+                return cfg;
+            }
+        }
+        public static AppConfig Load()
+        {
+            string path=ConfigPath();
+            if(!File.Exists(path)&&!File.Exists(path+".bak"))return AppConfig.CreateDefault();
+            try{return ReadConfig(path);}
+            catch(Exception){
+                var cfg=ReadConfig(path+".bak");
+                if(File.Exists(path))File.Copy(path,path+".damaged-"+DateTime.Now.ToString("yyyyMMddHHmmss"));
+                File.Copy(path+".bak",path,true);
+                string root=Path.Combine(Root(),"frames");
+                if(Directory.Exists(root))foreach(string folder in Directory.GetDirectories(root)){
+                    string key=Path.GetFileName(folder);
+                    Guid id;
+                    if(Guid.TryParseExact(key,"N",out id)&&!cfg.Frames.Any(f=>f.Id==key)&&Directory.EnumerateFileSystemEntries(folder).Any())
+                        cfg.Frames.Add(new FrameModel{Id=key,Name="已恢复的分区",X=120,Y=100+cfg.Frames.Count*30});
+                }
+                return cfg;
+            }
+        }
+        public static void Save(AppConfig cfg)
+        {
+            DataContractJsonSerializer ser = new DataContractJsonSerializer(typeof(AppConfig));
+            string path = ConfigPath();
+            string tmp = path + ".tmp";
+            using (FileStream fs = File.Create(tmp))
+            {
+                ser.WriteObject(fs, cfg);
+            }
+            if(File.Exists(path)){File.Replace(tmp,path,path+".bak");return;}
+            File.Move(tmp, path);
+        }
+    }
+
+    public static class DesktopView
+    {
+        [ComImport, Guid("6D5140C1-7436-11CE-8034-00AA006009FA"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface Services { void QueryService(ref Guid service,ref Guid iid,[MarshalAs(UnmanagedType.Interface)] out Browser browser); }
+
+        [ComImport, Guid("000214E2-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface Browser {
+            void GetWindow(); void Help(); void InsertMenus(); void SetMenu(); void RemoveMenus(); void Status();
+            void Enable(); void Translate(); void Browse(); void Stream(); void Control(); void Send();
+            void QueryActiveShellView([MarshalAs(UnmanagedType.IUnknown)] out object view);
+        }
+        [ComImport, Guid("cde725b0-ccc9-4519-917e-325d72fab4ce"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface Folder {
+            void Current(); void SetMode(); void GetFolder();
+            void Item(int index,out IntPtr pidl);
+            void ItemCount(uint flags,out int count);
+            void Items(); void Mark(); void Focus();
+            void GetItemPosition(IntPtr pidl,out Point pt);
+            void GetSpacing(out Point pt); void DefaultSpacing();
+            [PreserveSig] int GetAutoArrange();
+            void SelectItem();
+            void SelectAndPositionItems(uint count,[In,MarshalAs(UnmanagedType.LPArray,SizeParamIndex=0)] IntPtr[] ids,[In,MarshalAs(UnmanagedType.LPArray,SizeParamIndex=0)] Point[] pts,uint flags);
+        }
+        [DllImport("shell32.dll",CharSet=CharSet.Unicode)]
+        static extern bool SHGetPathFromIDListW(IntPtr pidl,System.Text.StringBuilder path);
+        static Folder Open()
+        {
+            dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+            object loc=0,root=null;
+            int hwnd=0;
+            object desk=shell.Windows().FindWindowSW(ref loc,ref root,8,out hwnd,1);
+            Browser browser;
+            Guid sid=new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837"),iid=typeof(Browser).GUID;
+            ((Services)desk).QueryService(ref sid,ref iid,out browser);
+            object view;
+            browser.QueryActiveShellView(out view);
+            return (Folder)view;
+        }
+        static void Scan(Folder folder,Action<string,Point,IntPtr> visit)
+        {
+            int n;
+            folder.ItemCount(2,out n);
+            var path=new System.Text.StringBuilder(512);
+            for(int i=0;i<n;i++){
+                IntPtr id;
+                folder.Item(i,out id);
+                try{
+                    Point pt;
+                    folder.GetItemPosition(id,out pt);
+                    string name=SHGetPathFromIDListW(id,path)?path.ToString():"";
+                    visit(name,pt,id);
+                }finally{Marshal.FreeCoTaskMem(id);}
+            }
+        }
+        public static Dictionary<string,Point> Snapshot()
+        {
+            var result=new Dictionary<string,Point>(StringComparer.OrdinalIgnoreCase);
+            var view=Open();
+            Scan(view,delegate(string name,Point p,IntPtr id){if(name.Length>0)result[name]=p;});
+            return result;
+        }
+        public static string Check(){
+            var v=Open();Point spacing;v.GetSpacing(out spacing);
+            return "auto="+v.GetAutoArrange()+" spacing="+spacing;
+        }
+        [DllImport("shell32.dll")] static extern IntPtr ILClone(IntPtr id);
+        public static void Restore(List<IconSpot> pending)
+        {
+            if(pending.Count==0)return;
+            Folder view=Open();
+            if(view.GetAutoArrange()!=1)return;
+            var ids=new Dictionary<string,IntPtr>(StringComparer.OrdinalIgnoreCase);
+            var occupied=new List<Point>();
+            var moves=new List<IconSpot>();
+            Point spacing;
+            view.GetSpacing(out spacing);
+            try{
+                Scan(view,delegate(string name,Point pt,IntPtr id){
+                    IconSpot spot=pending.Find(s=>s.Matches(name));
+                    if(spot==null){occupied.Add(pt);return;}
+                    if(spot.X==pt.X && spot.Y==pt.Y){pending.Remove(spot);occupied.Add(pt);return;}
+                    ids[name]=ILClone(id);
+                    moves.Add(spot);
+                });
+                var keys=new List<IntPtr>();
+                var targets=new List<Point>();
+                foreach(IconSpot spot in moves){
+                    Point pt=new Point(spot.X,spot.Y);
+                    if(occupied.Any(o=>Math.Abs(o.X-pt.X)<spacing.X/2 && Math.Abs(o.Y-pt.Y)<spacing.Y/2))continue;
+                    if(ids[spot.Path]==IntPtr.Zero)continue;
+                    keys.Add(ids[spot.Path]);
+                    targets.Add(pt);
+                    occupied.Add(pt);
+                }
+                if(keys.Count>0)view.SelectAndPositionItems((uint)keys.Count,keys.ToArray(),targets.ToArray(),0x80);
+            }finally{foreach(var id in ids.Values)Marshal.FreeCoTaskMem(id);}
+        }
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h,int cmd);
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
+        [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,System.Text.StringBuilder name,int length);
+        static IntPtr last;
+        static bool desktop;
+        public static void Follow(IEnumerable<Form> frames)
+        {
+            IntPtr h=GetForegroundWindow();
+            if(h!=last){
+                last=h;
+                var name=new System.Text.StringBuilder(80);
+                GetClassName(h,name,80);
+                desktop=name.ToString()=="Progman"||name.ToString()=="WorkerW";
+            }
+            if(!desktop||h==IntPtr.Zero)return;
+            foreach(Form f in frames){
+                if(!f.Visible||f.IsDisposed)continue;
+                IntPtr current=f.Handle;
+                for(int i=0;i<1500;i++){
+                    current=GetWindow(current,3);
+                    if(current==IntPtr.Zero)break;
+                    if(current!=h)continue;
+                    SetWindowPos(f.Handle,GetWindow(h,3),0,0,0,0,0x0013|0x0200);
+                    break;
+                }
+            }
+        }
+    }
+
+    [DataContract]
+    public class IconSpot
+    {
+        [DataMember] public string Path;
+        [DataMember] public int X;
+        [DataMember] public int Y;
+        [DataMember] public bool Returning;
+        public bool Matches(string path){return string.Equals(Path,path,StringComparison.OrdinalIgnoreCase);}
+    }
+
+    static class Files
+    {
+        public static void Open(Form owner,string path){
+            try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path){UseShellExecute=true});}
+            catch(Exception ex){MessageBox.Show(owner,ex.Message,"无法打开");}
+        }
+        public static void NotifyDesktop()
+        {
+            Native.SHChangeNotify(0x08000000, 0x1000, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        public static string UniqueDestination(string folder, string fileName)
+        {
+            string dest = Path.Combine(folder, fileName);
+            if (!File.Exists(dest) && !Directory.Exists(dest)) return dest;
+            string baseName = Path.GetFileNameWithoutExtension(fileName);
+            string ext = Path.GetExtension(fileName);
+            for (int i = 1; i < 40; i++)
+            {
+                string suffix = i == 1 ? " - 副本" : " - 副本 (" + i + ")";
+                string candidate = Path.Combine(folder, baseName + suffix + ext);
+                if (!File.Exists(candidate) && !Directory.Exists(candidate)) return candidate;
+            }
+            throw new IOException("重名太多");
+        }
+
+        public static bool SameFolder(string path, string folder)
+        {
+            string full = Path.GetFullPath(path).TrimEnd('\\');
+            string dest = Path.GetFullPath(folder).TrimEnd('\\');
+            if (full.Equals(dest, StringComparison.OrdinalIgnoreCase)) return true;
+            if (dest.StartsWith(full + "\\", StringComparison.OrdinalIgnoreCase)) return true;
+            string parent = Path.GetDirectoryName(full);
+            return parent != null && parent.TrimEnd('\\').Equals(dest, StringComparison.OrdinalIgnoreCase);
+        }
+
+        static int attempts;
+        public static void Schedule(){attempts=16;}
+        public static void RestoreTick()
+        {
+            if(attempts<=0)return;
+            var spots=App.Config.Positions;
+            if(spots==null||!spots.Any(s=>s.Returning)){attempts=0;return;}
+            var pending=spots.Where(s=>s.Returning).ToList();
+            attempts--;
+            try{DesktopView.Restore(pending);}catch(COMException){}catch(Exception ex){System.Diagnostics.Debug.WriteLine(ex);}
+            if(spots.RemoveAll(s=>s.Returning && (attempts==0||!pending.Contains(s)))>0)App.RequestSave();
+        }
+
+        public static bool MoveInto(string source, string folder, Dictionary<string,Point> snapshot=null)
+        {
+            if (!File.Exists(source) && !Directory.Exists(source)) throw new FileNotFoundException("文件已移动或不存在",source);
+            if (SameFolder(source, folder)) return false;
+            string name = Path.GetFileName(source.TrimEnd('\\'));
+            string dest = UniqueDestination(folder, name);
+            var spots=App.Config.Positions;
+            if(spots==null)spots=App.Config.Positions=new List<IconSpot>();
+            IconSpot spot=spots.Find(s=>s.Matches(source));
+            Point pt;
+            if(snapshot!=null && snapshot.TryGetValue(source,out pt))spot=new IconSpot{X=pt.X,Y=pt.Y};
+            if (Directory.Exists(source)) Directory.Move(source, dest);
+            else File.Move(source, dest);
+            spots.RemoveAll(s=>s.Matches(source)||s.Matches(dest));
+            if(spot!=null){
+                spot.Path=dest;
+                spot.Returning=string.Equals(folder,Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),StringComparison.OrdinalIgnoreCase);
+                spots.Add(spot);
+                if(spot.Returning)Schedule();
+                App.RequestSave();
+            }
+            return true;
+        }
+
+        public static Bitmap LoadIcon(string path)
+        {
+            Native.ShFileInfo info = new Native.ShFileInfo();
+            uint cb = (uint)Marshal.SizeOf(typeof(Native.ShFileInfo));
+            Native.SHGetFileInfo(path, 0, ref info, cb, Native.ShgfiIcon);
+            if (info.hIcon == IntPtr.Zero) return SystemIcons.Application.ToBitmap();
+            try { Icon icon = Icon.FromHandle(info.hIcon);
+            Bitmap bitmap = icon.ToBitmap();
+
+            return bitmap; } finally{Native.DestroyIcon(info.hIcon);}
+        }
+
+        public static Color Parse(string hex, Color fallback)
+        {
+            if (string.IsNullOrEmpty(hex) || hex.Length != 7 || hex[0] != '#') return fallback;
+            try
+            {
+                int r = Convert.ToInt32(hex.Substring(1, 2), 16);
+                int g = Convert.ToInt32(hex.Substring(3, 2), 16);
+                int b = Convert.ToInt32(hex.Substring(5, 2), 16);
+                return Color.FromArgb(r, g, b);
+            }
+            catch
+            {
+                return fallback;
+            }
+        }
+
+        public static string ToHex(Color color)
+        {
+            return "#" + color.R.ToString("X2") + color.G.ToString("X2") + color.B.ToString("X2");
+        }
+
+        public static int Clamp(int value)
+        {
+            if (value < 0) return 0;
+            if (value > 255) return 255;
+            return value;
+        }
+
+        public static Color Shift(Color color, int delta)
+        {
+            return Color.FromArgb(Clamp(color.R + delta), Clamp(color.G + delta), Clamp(color.B + delta));
+        }
+
+        public static bool IsLight(Color color)
+        {
+            double l = (0.299 * color.R + 0.587 * color.G + 0.114 * color.B) / 255.0;
+            return l > 0.62;
+        }
+    }
+
+    static class Startup
+    {
+        const string ValueName = "桌面分区";
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+        public static bool IsEnabled()
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKey, false))
+            {
+                if (key == null) return false;
+                string value = key.GetValue(ValueName) as string;
+                return !string.IsNullOrEmpty(value);
+            }
+        }
+
+        public static void SetEnabled(bool enabled)
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RunKey, true))
+            {
+                if (key == null) return;
+                if (enabled) key.SetValue(ValueName, "\"" + Application.ExecutablePath + "\"");
+                else key.DeleteValue(ValueName, false);
+            }
+        }
+    }
+
+    static class App
+    {
+        public static AppConfig Config;
+        public static HomeForm Home;
+        public static bool Exiting;
+        static List<FrameForm> frames = new List<FrameForm>();
+        static NotifyIcon tray;
+        static System.Windows.Forms.Timer saveTimer;
+        static bool told;
+
+        public static void Start()
+        {
+            Config = Store.Load();
+            Files.Schedule();
+            Config.Autostart = Startup.IsEnabled();
+            told = Config.ToldTray;
+            saveTimer = new System.Windows.Forms.Timer();
+            saveTimer.Interval = 400;
+            saveTimer.Tick += delegate {saveTimer.Stop();SaveSettings();};
+            Home = new HomeForm();
+            ApplyTopmost();
+            foreach (FrameModel model in Config.Frames.ToArray())
+            {
+                if (string.IsNullOrEmpty(model.Id)) continue;
+                Store.FrameFolder(model.Id);
+                Open(model, false);
+            }
+            BuildTray();
+        }
+
+        static bool warned;
+        static void SaveSettings(){
+            try{Store.Save(Config);warned=false;}
+            catch(Exception ex){
+                if(!warned){
+                    warned=true;
+                    MessageBox.Show("未能保存分区设置。请检查磁盘空间和目录权限。"+Environment.NewLine+ex.Message,"桌面分区");
+                }
+                if(!Exiting){saveTimer.Interval=5000;saveTimer.Start();}
+            }
+        }
+        public static void RequestSave()
+        {
+            saveTimer.Stop();
+            saveTimer.Interval=400;saveTimer.Start();
+        }
+
+        public static void ApplyStyle()
+        {
+            foreach (FrameForm frame in frames) frame.ApplyStyle();
+            if (Home != null) Home.ReadStyle();
+            RequestSave();
+        }
+
+        public static void ApplyTopmost()
+        {
+            if (Home != null) Home.TopMost = Config.Topmost;
+            foreach (FrameForm frame in frames) frame.TopMost = Config.Topmost;
+            RequestSave();
+        }
+
+        public static void CreateFrame(string name)
+        {
+            
+            if (name == null) return;
+            name = name.Trim().Replace("\r", "").Replace("\n", "");
+            if (name.Length == 0) return;
+            if (name.Length > 16) name = name.Substring(0, 16);
+            FrameModel model = new FrameModel();
+            model.Id = Guid.NewGuid().ToString("N");
+            model.Name = name;
+            Rectangle area = Screen.PrimaryScreen.WorkingArea;
+            int n = frames.Count;
+            model.X = area.Left + 28 + (n % 6) * 26;
+            model.Y = area.Top + 28 + (n % 6) * 26;
+            for(int y=area.Top+48;y+160<area.Bottom;y+=184){
+                for(int x=area.Right-370;x>=area.Left;x-=346){
+                    Rectangle candidate=new Rectangle(x-8,y-8,340,178);
+                    if(!Home.Bounds.IntersectsWith(candidate)&&!frames.Any(f=>f.Bounds.IntersectsWith(candidate))){
+                        model.X=x;model.Y=y;break;
+                    }
+                }
+                if(model.Y==y)break;
+            }
+            Store.FrameFolder(model.Id);
+            Config.Frames.Add(model);
+            SaveSettings();
+            FrameForm form = Open(model, true);
+            form.BringToFront();
+        }
+
+        static FrameForm Open(FrameModel model, bool created)
+        {
+            FrameForm form = new FrameForm(model);
+            frames.Add(form);
+            form.FormClosed += delegate { frames.Remove(form); };
+            form.Show();
+            if (created) form.Activate();
+            return form;
+        }
+
+        public static void RemoveFrame(string id)
+        {
+            for (int i = Config.Frames.Count - 1; i >= 0; i--)
+            {
+                if (Config.Frames[i].Id == id) Config.Frames.RemoveAt(i);
+            }
+            SaveSettings();
+        }
+
+        public static void Tick(){DesktopView.Follow(frames);Files.RestoreTick();}
+        public static void ShowAll()
+        {
+            foreach(FrameForm frame in frames){
+                frame.Show();
+                frame.BringToFront();
+            }
+            if(Home==null)return;
+            Home.ReadStyle();
+            Home.WindowState=FormWindowState.Normal;
+            Home.Show();
+            Home.BringToFront();
+            Home.Activate();
+        }
+        public static void HideHomeToTray()
+        {
+            Home.Hide();
+            if (!told)
+            {
+                told = true;
+                Config.ToldTray = true;
+                SaveSettings();
+                tray.ShowBalloonTip(1800, "桌面分区", "还在右下角。右键可以新建框。", ToolTipIcon.Info);
+            }
+        }
+
+        public static void Exit()
+        {
+            Exiting = true;
+            try { Store.Save(Config); } catch { }
+            foreach (FrameForm frame in frames.ToArray()) frame.ForceClose();
+            if (tray != null)
+            {
+                tray.Visible = false;
+                tray.Dispose();
+            }
+            Application.Exit();
+        }
+
+        static void BuildTray()
+        {
+            tray = new NotifyIcon();
+            tray.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            tray.Text = "桌面分区";
+            tray.Visible = true;
+            ContextMenuStrip menu = MenuSkin.Make(true);
+            
+            menu.Items.Add("新建分区与设置", null, delegate { ShowAll(); });
+            ToolStripMenuItem auto = new ToolStripMenuItem("开机自动启动");
+            menu.Opening+=delegate {auto.Checked=Config.Autostart;}; auto.CheckOnClick = true;
+            auto.Checked = Startup.IsEnabled();
+            auto.Click += delegate { Startup.SetEnabled(auto.Checked); Config.Autostart = auto.Checked; Home.Invalidate(); RequestSave(); };
+            menu.Items.Add(auto);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("退出", null, delegate { Exit(); });
+            tray.ContextMenuStrip = menu;
+            tray.DoubleClick += delegate { ShowAll(); };
+        }
+    }
+
+    static class Palette
+    {
+        public static Color C(string value){return ColorTranslator.FromHtml(value);}
+        public static bool Dark {get{return !Files.IsLight(Files.Parse(App.Config.Color,Color.White));}}
+        public static Color Paper {get{return C(Dark?"#25313B":"#FFFFFF");}}
+        public static Color Text {get{return C(Dark?"#F1F5F8":"#243238");}}
+        public static Color Quiet {get{return C(Dark?"#B1C1CB":"#607079");}}
+        public static Color Surface {get{return C(Dark?"#34434F":"#F0F4F5");}}
+        public static Color Accent {get{return C(Dark?"#83E0CC":"#136F63");}}
+        public static Color Red {get{return C(Dark?"#FFACA6":"#B43F39");}}
+        public static Color Active {get{return C(Dark?"#354F54":"#E3F3EE");}}
+        public static Color Primary {get{return C(Dark?"#187D70":"#157166");}}
+        public static void Round(ToolStripDropDown menu){
+            menu.HandleCreated+=delegate{FrameForm.SmoothCorners(menu.Handle);};
+        }
+    }
+
+    sealed class MenuSkin : ToolStripRenderer
+    {
+        static readonly Font symbols=new Font("Segoe MDL2 Assets",16,GraphicsUnit.Pixel);
+        static readonly Font words=new Font("Microsoft YaHei UI",14,GraphicsUnit.Pixel);
+        static string Symbol(string name){
+            switch(name){
+                case "在文件夹中显示": case "打开文件夹": return "\uE8B7";
+                case "重命名": return "\uE70F";
+                case "图标对齐": return "\uECA5";
+                case "自动适应大小": return "\uE740";
+                case "解散分区": return "\uE738";
+                case "移回桌面": return "\uE7F4";
+                case "打开": return "\uE8A7";
+                case "开机自动启动": return "\uE916";
+                case "退出": return "\uE7E8";
+                default: return "\uE713";
+            }
+        }
+        public static ContextMenuStrip Make(bool tray=false){
+            var m=new ContextMenuStrip{ShowImageMargin=false,ShowCheckMargin=false,
+                MinimumSize=new Size(196,0),Padding=new Padding(5,6,5,6),Renderer=new MenuSkin(),Font=words};
+            Palette.Round(m);
+            m.ItemAdded+=delegate(object sender,ToolStripItemEventArgs e){
+                e.Item.AutoSize=false;
+                e.Item.Size=new Size(196,e.Item is ToolStripSeparator?9:37);
+                e.Item.Margin=Padding.Empty;
+            };
+            m.Opening+=delegate {m.BackColor=Palette.Paper;};
+            if(!tray)m.Closed+=delegate{if(m.IsHandleCreated)m.BeginInvoke((Action)delegate{m.Dispose();});};
+            return m;
+        }
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e){e.Graphics.Clear(Palette.Paper);}
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e){}
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e){}
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e){}
+        protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e){}
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e){
+            using(var p=new Pen(Color.FromArgb(35,Palette.Quiet)))e.Graphics.DrawLine(p,12,4,e.Item.Width-12,4);
+        }
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e){
+            var item=(ToolStripMenuItem)e.Item;
+            var g=e.Graphics;
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            bool danger=item.Text=="解散分区"||item.Text=="退出";
+            int w=item.Width,h=item.Height;
+            if(item.Selected||item.Pressed)HomeForm.Box(g,danger?Color.FromArgb(32,Palette.Red):Palette.Active,5,1,w-10,h-2,8);
+            Color ink=danger?Palette.Red:Palette.Text;
+            var flags=TextFormatFlags.VerticalCenter|TextFormatFlags.NoPadding|TextFormatFlags.SingleLine;
+            if(item.Text=="打开文件夹"||item.Text=="在文件夹中显示"){
+                using(var p=new Pen(Palette.Quiet,1.4f)){
+                    p.LineJoin=LineJoin.Round;
+                    g.DrawPolygon(p,new[]{new Point(17,13),new Point(23,13),new Point(25,15),new Point(32,15),new Point(32,25),new Point(17,25)});
+                    g.DrawLine(p,17,17,32,17);
+                }
+            }else if(item.Text=="解散分区"){
+                using(var p=new Pen(ink,1.5f)){
+                    g.DrawEllipse(p,17,11,15,15);
+                    g.DrawLine(p,21,18.5f,28,18.5f);
+                }
+            }else TextRenderer.DrawText(g,Symbol(item.Text),symbols,new Rectangle(13,0,24,h),danger?ink:Palette.Quiet,flags|TextFormatFlags.HorizontalCenter);
+            TextRenderer.DrawText(g,item.Text,words,new Rectangle(45,0,w-78,h),ink,flags);
+            if(item.HasDropDownItems||item.Checked)
+                TextRenderer.DrawText(g,item.Checked?"\uE73E":"\uE76C",symbols,new Rectangle(w-36,0,24,h),item.Checked?Palette.Accent:Palette.Quiet,flags|TextFormatFlags.HorizontalCenter);
+        }
+    }
+
+    sealed class FramePrompt : Form
+    {
+        TextBox field=new TextBox();
+        bool remove;
+        string name;
+        public FramePrompt(string current,bool dissolve){
+            name=current;remove=dissolve;
+            FormBorderStyle=FormBorderStyle.None;
+            ShowInTaskbar=false;StartPosition=FormStartPosition.Manual;
+            BackColor=Palette.Paper;DoubleBuffered=true;ClientSize=new Size(334,184);
+            HandleCreated+=delegate{FrameForm.SmoothCorners(Handle);};
+            Text=remove?"解散分区":"重命名分区";
+            field.BorderStyle=BorderStyle.None;field.Text=current;field.MaxLength=16;
+            field.Font=new Font("Microsoft YaHei UI",15,GraphicsUnit.Pixel);
+            field.BackColor=Palette.Surface;field.ForeColor=Palette.Text;
+            field.SetBounds(34,68,266,25);
+            if(!remove)Controls.Add(field);
+            Button cancel=Choice("取消",128,Palette.Surface,Palette.Text,DialogResult.Cancel);
+            Button ok=Choice(remove?"解散":"保存",224,remove?Palette.C("#B4403B"):Palette.Primary,Color.White,DialogResult.OK);
+            CancelButton=cancel;AcceptButton=remove?cancel:ok;
+            field.TextChanged+=delegate{ok.Enabled=field.Text.Trim().Length>0;};
+            Shown+=delegate{if(remove)cancel.Focus();else{field.Focus();field.SelectAll();}};
+        }
+        Button Choice(string text,int x,Color bg,Color fg,DialogResult result){
+            Button b=new Button{Text=text,DialogResult=result,BackColor=bg,ForeColor=fg,FlatStyle=FlatStyle.Flat,
+                Font=new Font("Microsoft YaHei UI",14,GraphicsUnit.Pixel),Cursor=Cursors.Hand};
+            b.FlatAppearance.BorderSize=0;b.SetBounds(x,126,86,36);
+            using(var path=FrameForm.RoundPath(b.ClientRectangle,8))b.Region=new Region(path);
+            Controls.Add(b);return b;
+        }
+        protected override void OnPaint(PaintEventArgs e){
+            Graphics g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
+            using(var f=new Font("Microsoft YaHei UI",17,FontStyle.Bold,GraphicsUnit.Pixel))
+                TextRenderer.DrawText(g,Text,f,new Point(21,19),Palette.Text);
+            if(!remove)HomeForm.Box(g,Palette.Surface,23,56,288,44,9);
+            else using(var f=new Font("Microsoft YaHei UI",14,GraphicsUnit.Pixel))
+                TextRenderer.DrawText(g,"「"+name+"」中的文件将移回桌面。\n遇到同名文件会保留两份。",f,new Rectangle(22,53,292,69),Palette.Quiet,TextFormatFlags.WordBreak|TextFormatFlags.NoPrefix);
+        }
+        public static string Ask(Form owner,string name,bool remove){
+            using(var f=new FramePrompt(name,remove)){
+                var area=Screen.FromControl(owner).WorkingArea;
+                f.Left=Math.Max(area.Left,Math.Min(area.Right-f.Width,owner.Left+(owner.Width-f.Width)/2));
+                f.Top=Math.Max(area.Top,Math.Min(area.Bottom-f.Height,owner.Top+(owner.Height-f.Height)/2));
+                f.TopMost=owner.TopMost;
+                return f.ShowDialog(owner)==DialogResult.OK?f.field.Text.Trim():null;
+            }
+        }
+    }
+
+    class HomeForm : Form
+    {
+        static Color ink=Color.FromArgb(30,42,47), muted=Color.FromArgb(95,108,114), teal=Color.FromArgb(21,113,102);
+        string[] colors={"#F4F1EA","#E1F1EA","#DEEAFB","#ECE5FA","#FBE3DA","#26343F"};
+        sealed class HintBox : TextBox
+        {
+            protected override void WndProc(ref Message m){
+                base.WndProc(ref m);
+                if((m.Msg==15||m.Msg==0x318)&&TextLength==0){
+                    using(var g=m.Msg==15?Graphics.FromHwnd(Handle):Graphics.FromHdc(m.WParam))
+                        TextRenderer.DrawText(g,"输入项目名",Font,ClientRectangle,Palette.Quiet,TextFormatFlags.VerticalCenter|TextFormatFlags.NoPadding|TextFormatFlags.SingleLine);
+                }
+            }
+        }
+        TextBox input=new HintBox();
+        bool sliding;
+        int hover=-1;
+        [DllImport("user32.dll",CharSet=CharSet.Unicode)]
+        static extern IntPtr SendMessage(IntPtr hwnd,int msg,int w,string text);
+        public HomeForm(){
+            FormBorderStyle=FormBorderStyle.None;
+            Text="桌面分区";
+            StartPosition=FormStartPosition.CenterScreen;
+            DoubleBuffered=true;
+            BackColor=Palette.Paper;
+            ClientSize=new Size(376,416);
+            HandleCreated+=delegate {FrameForm.SmoothCorners(Handle);};
+            input.BorderStyle=BorderStyle.None;
+            input.BackColor=C("#F3F6F6");
+            input.ForeColor=ink;
+            input.Font=new Font("Microsoft YaHei UI",14,GraphicsUnit.Pixel);
+            input.MaxLength=16;
+            input.SetBounds(40,100,184,24);
+            Controls.Add(input);
+            ReadStyle();
+            input.AccessibleName="项目名称";
+            input.KeyDown+=delegate(object s,KeyEventArgs e){if(e.KeyCode==Keys.Enter){e.SuppressKeyPress=true;Create();}};
+            KeyPreview=true;
+            KeyDown+=delegate(object s,KeyEventArgs e){if(e.KeyCode==Keys.Escape)Close();};
+        }
+        void Create(){
+            int index=1;
+            while(App.Config.Frames.Any(f=>f.Name=="新分区 "+index))index++;
+            App.CreateFrame(input.Text.Trim().Length==0?"新分区 "+index:input.Text);
+            input.Clear();
+            Invalidate();
+        }
+        public void ReadStyle(){
+            ink=Palette.Text; muted=Palette.Quiet; teal=Palette.Primary;
+            BackColor=Palette.Paper;input.BackColor=Palette.Surface;input.ForeColor=ink;
+            Invalidate();
+        }
+        static Color C(string hex){return Files.Parse(hex,Color.White);}
+        public static void Box(Graphics g,Color color,int x,int y,int w,int h,int r){
+            using(var b=new SolidBrush(color))
+            using(var path=FrameForm.RoundPath(new Rectangle(x,y,w,h),r))g.FillPath(b,path);
+        }
+        static void T(Graphics g,string text,int x,int y,int size,Color color,bool bold=false){
+            using(var f=new Font("Microsoft YaHei UI",size,bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel))
+            TextRenderer.DrawText(g,text,f,new Point(x,y),color,TextFormatFlags.NoPadding);
+        }
+        void Toggle(Graphics g,int y,bool on){
+            Box(g,on?teal:C(Palette.Dark?"#536471":"#CFD7D9"),310,y,38,22,11);
+            Box(g,Color.White,on?329:313,y+3,16,16,8);
+        }
+        protected override void OnPaint(PaintEventArgs e){
+            var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
+            var cfg=App.Config;
+            
+            Box(g,teal,28,27,36,36,10);
+            Box(g,Color.White,36,36,8,18,3);
+            Box(g,C("#A7E4CF"),47,36,9,7,2);
+            Box(g,Color.White,47,46,9,8,2);
+            T(g,"桌面分区",76,30,21,ink,true);
+            T(g,cfg.Frames.Count+" 个分区",178,38,12,muted);
+            if(hover==1)Box(g,Palette.Surface,320,27,32,32,10);
+            using(var pen=new Pen(muted,1.6f)){g.DrawLine(pen,331,38,341,48);g.DrawLine(pen,341,38,331,48);}
+            Box(g,Palette.Surface,28,87,210,46,12);
+            Box(g,hover==2?C("#10594F"):teal,248,87,100,46,12);
+            T(g,"＋ 新建分区",255,99,15,Color.White,true);
+            T(g,"分区背景",28,164,14,ink,true);
+            for(int i=0;i<7;i++){
+                int x=32+i*47;
+                if(i==6){
+                    using(var brush=new LinearGradientBrush(new Point(x,197),new Point(x+26,223),C("#F7AD88"),C("#8487DA"))){
+                        brush.InterpolationColors=new ColorBlend{Colors=new[]{C("#F7AD88"),C("#95DFCC"),C("#8487DA")},Positions=new[]{0f,.5f,1f}};
+                        g.FillEllipse(brush,x,197,28,28);
+                    }
+                    using(var pen=new Pen(ink,1.6f)){g.DrawLine(pen,x+8,211,x+20,211);g.DrawLine(pen,x+14,205,x+14,217);}
+                }else Box(g,C(colors[i]),x,197,28,28,14);
+                if(i==Array.IndexOf(colors,cfg.Color) || (i==6&&!colors.Contains(cfg.Color)) || hover==10+i)
+                    using(var pen=new Pen(hover==10+i?muted:Palette.Accent,1.8f))g.DrawEllipse(pen,x-4,193,36,36);
+            }
+            T(g,"不透明度",28,251,14,muted);
+            Box(g,Palette.Surface,108,259,182,5,2);
+            int v=(cfg.Opacity-60)*182/40;
+            if(v>0)Box(g,Palette.Accent,108,259,v,5,2);
+            Box(g,Palette.Accent,100+v,253,17,17,8);
+            T(g,cfg.Opacity+"%",308,251,14,ink);
+            Box(g,Color.FromArgb(65,muted),28,297,320,1,1);
+            T(g,"固定在最前",28,319,14,ink);
+            T(g,"开机自动启动",28,363,14,ink);
+            Toggle(g,318,cfg.Topmost);Toggle(g,362,cfg.Autostart);
+        }
+        int Hit(int x,int y){
+            if(x>=320&&x<=352&&y>=27&&y<=59)return 1;
+            if(y>=87&&y<=133&&x>=248&&x<=348)return 2;
+            if(y>=191&&y<=231&&x>=26&&x<=348)return 10+(x-26)/47;
+            if(y>=245&&y<=278&&x>=98&&x<=300)return 3;
+            if(x>=28&&x<=348&&y>=312&&y<=346)return 4;
+            if(x>=28&&x<=348&&y>=356&&y<=390)return 5;
+            return -1;
+        }
+        protected override void OnMouseMove(MouseEventArgs e){
+            int h=Hit(e.X,e.Y);
+            if(h!=hover){hover=h;Cursor=h<0?Cursors.Default:Cursors.Hand;Invalidate();}
+            if(sliding){App.Config.Opacity=60+Math.Min(40,Math.Max(0,(int)Math.Round((e.X-108)*40.0/182)));App.ApplyStyle();}
+        }
+        protected override void OnMouseLeave(EventArgs e){hover=-1;Invalidate();base.OnMouseLeave(e);}
+        protected override void OnMouseCaptureChanged(EventArgs e){if(!Capture)sliding=false;base.OnMouseCaptureChanged(e);}
+        protected override void OnMouseUp(MouseEventArgs e){sliding=false;Capture=false;}
+        protected override void OnMouseDown(MouseEventArgs e){
+            if(e.Button!=MouseButtons.Left)return;
+            int h=Hit(e.X,e.Y);
+            var cfg=App.Config;
+            if(h==1)Close();
+            else if(h==2)Create();
+            else if(h==3){sliding=true;Capture=true;OnMouseMove(e);}
+            else if(h==4){cfg.Topmost=!cfg.Topmost;App.ApplyTopmost();}
+            else if(h==5){Startup.SetEnabled(!cfg.Autostart);cfg.Autostart=Startup.IsEnabled();App.RequestSave();}
+            else if(h==16){
+                using(var d=new ColorDialog{FullOpen=true,Color=C(cfg.Color)})
+                    if(d.ShowDialog(this)==DialogResult.OK){cfg.Color=Files.ToHex(d.Color);App.ApplyStyle();}
+            }else if(h>=10){cfg.Color=colors[h-10];App.ApplyStyle();}
+            else if(e.Y<80)NativeRelease.Drag(Handle);
+            else if(e.Y<134)input.Focus();
+            Invalidate();
+        }
+        protected override void OnFormClosing(FormClosingEventArgs e){
+            if(!App.Exiting&&e.CloseReason==CloseReason.UserClosing){e.Cancel=true;App.HideHomeToTray();}
+        }
+    }
+
+    class DropHint : Label
+    {
+        protected override void OnPaint(PaintEventArgs e){
+            Graphics g=e.Graphics;
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            int x=Width/2;
+            using(var path=FrameForm.RoundPath(new Rectangle(13,6,Width-27,Height-20),11))
+            using(var pen=new Pen(Color.FromArgb(88,ForeColor),1.2f)){
+                pen.DashPattern=new float[]{4,4};g.DrawPath(pen,path);
+            }
+            using(var pen=new Pen(ForeColor,1.6f)){
+                g.DrawLine(pen,x,24,x,38);
+                g.DrawLines(pen,new[]{new Point(x-6,32),new Point(x,38),new Point(x+6,32)});
+                g.DrawLines(pen,new[]{new Point(x-10,38),new Point(x-10,43),new Point(x+10,43),new Point(x+10,38)});
+            }
+            TextRenderer.DrawText(g,"拖入文件或文件夹",Font,new Rectangle(0,49,Width,26),ForeColor,TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter);
+        }
+    }
+    sealed class AlignmentPicker : Control
+    {
+        const int Cell=40;
+        readonly int selected;
+        int hover=-1;
+        static readonly string[] Names={"左上","上方居中","右上","左侧居中","正中","右侧居中","左下","下方居中","右下"};
+        public event Action<int> Selected;
+        public AlignmentPicker(int value)
+        {
+            selected=value;
+            Size=new Size(132,160);
+            BackColor=Palette.Paper;
+            DoubleBuffered=true;
+            Cursor=Cursors.Hand;
+            AccessibleName="图标对齐";
+        }
+        int Hit(Point p)
+        {
+            if(!new Rectangle(6,6,120,120).Contains(p))return -1;
+            return (p.Y-6)/Cell*3+(p.X-6)/Cell;
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            int next=Hit(e.Location);
+            if(next!=hover){hover=next;Invalidate();}
+        }
+        protected override void OnMouseLeave(EventArgs e){hover=-1;Invalidate();}
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            int i=Hit(e.Location);
+            if(i>=0 && e.Button==MouseButtons.Left && Selected!=null)Selected(i);
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g=e.Graphics;
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            Color accent=Palette.Accent;
+            for(int i=0;i<9;i++){
+                int x=8+i%3*Cell,y=8+i/3*Cell;
+                Color bg=i==selected?Palette.Primary:i==hover?Palette.Active:Palette.Surface;
+                HomeForm.Box(g,bg,x,y,36,36,8);
+                Color dot=i==selected?Color.White:accent;
+                for(int j=0;j<4;j++)
+                    HomeForm.Box(g,dot,x+5+i%3*6+(j%2)*8,y+5+i/3*6+(j/2)*8,6,6,2);
+            }
+            int shown=hover>=0?hover:selected;
+            if(shown>=0&&shown<9)TextRenderer.DrawText(g,Names[shown],Font,new Rectangle(0,128,Width,26),accent,TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter);
+        }
+    }
+
+    sealed class TileViewport : Panel
+    {
+        public const int Rail=12;
+        public int Offset { get; private set; }
+        int limit, grab, remainder;
+        bool hover, dragging;
+        public TileViewport(){
+            DoubleBuffered=true;
+            ResizeRedraw=true;
+            AutoScroll=false;
+        }
+        public void SetRange(int content,int viewport){
+            limit=Math.Max(0,content-viewport);
+            Offset=Math.Min(limit,Offset);
+            if(limit==0){Capture=false;hover=false;Cursor=Cursors.Default;remainder=0;}
+            Invalidate();
+        }
+        int Track {get{return Math.Max(1,Height-6);}}
+        int Thumb {get{return Math.Min(Track,Math.Max(24,(int)Math.Round(Track*(double)Height/Math.Max(1,Height+limit))));}}
+        int ThumbY {get{return 3+(int)Math.Round((Track-Thumb)*(double)Offset/Math.Max(1,limit));}}
+        bool Over(Point p){return limit>0&&p.X>=Width-Rail&&ClientRectangle.Contains(p);}
+        void MoveTo(int value){
+            int target=Math.Max(0,Math.Min(limit,value));
+            if(target==Offset)return;
+            int delta=Offset-target;
+            Offset=target;
+            SuspendLayout();
+            foreach(Control tile in Controls)tile.Top+=delta;
+            ResumeLayout(false);
+            Invalidate();
+        }
+        public bool Wheel(MouseEventArgs e){
+            if(limit<=0)return false;
+            remainder+=e.Delta*52;
+            MoveTo(Offset-remainder/120);
+            remainder%=120;
+            var handled=e as HandledMouseEventArgs;
+            if(handled!=null)handled.Handled=true;
+            return true;
+        }
+        protected override void OnMouseWheel(MouseEventArgs e){
+            if(!Wheel(e))base.OnMouseWheel(e);
+        }
+        protected override void OnMouseMove(MouseEventArgs e){
+            bool next=Over(e.Location);
+            if(hover!=next){hover=next;Invalidate();}
+            Cursor=dragging||hover?Cursors.Hand:Cursors.Default;
+            if(dragging)MoveTo((int)Math.Round((e.Y-3-grab)*(double)limit/Math.Max(1,Track-Thumb)));
+            base.OnMouseMove(e);
+        }
+        protected override void OnMouseDown(MouseEventArgs e){
+            base.OnMouseDown(e);
+            if(e.Button!=MouseButtons.Left||!Over(e.Location))return;
+            if(e.Y<ThumbY||e.Y>=ThumbY+Thumb){
+                MoveTo(Offset+(e.Y<ThumbY?-1:1)*Math.Max(52,Height-24));
+                return;
+            }
+            grab=e.Y-ThumbY;dragging=true;Capture=true;Invalidate();
+        }
+        protected override void OnMouseUp(MouseEventArgs e){
+            if(dragging)Capture=false;
+            base.OnMouseUp(e);
+        }
+        protected override void OnMouseCaptureChanged(EventArgs e){
+            if(!Capture){dragging=false;Invalidate();}
+            base.OnMouseCaptureChanged(e);
+        }
+        protected override void OnMouseLeave(EventArgs e){
+            hover=false;Invalidate();base.OnMouseLeave(e);
+        }
+        protected override void OnPaint(PaintEventArgs e){
+            base.OnPaint(e);
+            if(limit<=0)return;
+            int width=hover||dragging?6:4;
+            Color tint=Files.IsLight(BackColor)?Color.FromArgb(19,36,45):Color.White;
+            int alpha=dragging?205:hover?155:86;
+            e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+            HomeForm.Box(e.Graphics,Color.FromArgb(alpha,tint),Width-(Rail+width)/2,ThumbY,width,Thumb,width/2);
+        }
+    }
+
+    class FrameForm : Form
+    {
+        FrameModel model;
+        string folder;
+        Panel header;
+        Label title;
+        Label countLabel;
+        TileViewport flow;
+        Label empty;
+        FileSystemWatcher watcher;
+        System.Windows.Forms.Timer refreshTimer;
+        bool dead;
+        bool hot;
+        bool loaded;
+
+        public FrameForm(FrameModel model)
+        {
+            this.model = model;
+            HandleCreated+=delegate {SmoothCorners(Handle);};
+            folder = Store.FrameFolder(model.Id);
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            AllowDrop = true;
+            DoubleBuffered = true;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            Location = new Point(model.X, model.Y);
+            MinimumSize=new Size(136,122); Padding=new Padding(7); ClientSize = new Size(320, 180);
+
+            header = new Panel(); header.Cursor=Cursors.Default;
+            header.Dock = DockStyle.Top;
+            header.Height = 30;
+            header.MouseDown += BeginDrag;
+            Controls.Add(header);
+
+            title = new Label();
+            title.AutoSize = false;
+            title.Font = new Font("Microsoft YaHei UI", 14f, FontStyle.Bold,GraphicsUnit.Pixel);
+            title.SetBounds(18, 5, 180, 22); title.AutoEllipsis=true; title.UseMnemonic=false; header.Paint+=delegate(object sender,PaintEventArgs e){e.Graphics.SmoothingMode=SmoothingMode.AntiAlias; HomeForm.Box(e.Graphics,Files.IsLight(BackColor)?Color.FromArgb(21,113,102):Color.FromArgb(113,222,200),6,11,8,8,4);};
+            title.Text = model.Name;
+            title.MouseDown += BeginDrag;
+            header.Controls.Add(title);
+
+            countLabel = new Label();
+            countLabel.AutoSize = false;
+            countLabel.Font = new Font("Microsoft YaHei UI", 13f,GraphicsUnit.Pixel);
+            countLabel.SetBounds(200, 5, 32, 20);
+            countLabel.TextAlign = ContentAlignment.MiddleRight;
+            header.Controls.Add(countLabel);
+
+            Button menu = new Button();
+            menu.Text = ""; menu.Paint+=delegate(object sender,PaintEventArgs e){e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;using(var b=new SolidBrush(menu.ForeColor))for(int i=0;i<3;i++)e.Graphics.FillEllipse(b,6+i*6,12,3,3);}; menu.Font=new Font("Segoe UI",12,GraphicsUnit.Pixel);
+            menu.SetBounds(258, 2, 26, 26);
+            menu.FlatStyle = FlatStyle.Flat;
+            menu.FlatAppearance.BorderSize = 0;
+            menu.Cursor = Cursors.Hand;
+            menu.Click += delegate { ShowMenu(menu); };
+            header.Controls.Add(menu);
+
+            flow = new TileViewport(); flow.Cursor=Cursors.Default;
+            flow.Dock = DockStyle.Fill;
+            
+            
+            
+            flow.AllowDrop = true;
+            flow.DragEnter += OnDragEnter;
+            flow.DragOver += OnDragOver;
+            flow.DragLeave += OnDragLeave;
+            flow.DragDrop += OnDragDrop;
+            Controls.Add(flow);
+            flow.BringToFront();
+
+            empty = new DropHint(); empty.Cursor=Cursors.Default;
+            empty.Text = "";
+            empty.Dock = DockStyle.Fill;
+            empty.TextAlign = ContentAlignment.MiddleCenter;
+            empty.Font = new Font("Microsoft YaHei UI", 14f,GraphicsUnit.Pixel);
+            Controls.Add(empty); empty.BringToFront(); empty.AllowDrop=true; empty.DragEnter+=OnDragEnter; empty.DragDrop+=OnDragDrop; empty.DragLeave+=OnDragLeave;
+
+            DragEnter += OnDragEnter;
+            DragOver += OnDragOver;
+            DragLeave += OnDragLeave;
+            DragDrop += OnDragDrop;
+
+            refreshTimer = new System.Windows.Forms.Timer();
+            refreshTimer.Interval = 200;
+            refreshTimer.Tick += delegate { refreshTimer.Stop(); Reload(); };
+
+            watcher = new FileSystemWatcher(folder);
+            watcher.Filter = "*";
+            watcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName;
+            watcher.SynchronizingObject = this;
+            watcher.Created += delegate { refreshTimer.Stop(); refreshTimer.Start(); };
+            watcher.Deleted += delegate { refreshTimer.Stop(); refreshTimer.Start(); };
+            watcher.Renamed += delegate(object sender,RenamedEventArgs e){
+                if(App.Config.Positions!=null){
+                    var record=App.Config.Positions.Find(s=>s.Matches(e.OldFullPath));
+                    if(record!=null){record.Path=e.FullPath;App.RequestSave();}
+                }
+                refreshTimer.Stop();refreshTimer.Start();
+            };
+            watcher.Error+=delegate{refreshTimer.Stop();refreshTimer.Start();};
+            watcher.EnableRaisingEvents = true;
+            foreach(Control c in new Control[]{this,header,title,countLabel,empty,flow})
+                c.MouseUp+=delegate(object sender,MouseEventArgs e){if(e.Button==MouseButtons.Right)ShowMenu(null);};
+            countLabel.MouseDown+=BeginDrag;
+            Text=model.Name;
+
+            ApplyStyle();
+            Reload();
+            loaded = true;
+            KeepOnScreen();
+        }
+
+        public void ApplyStyle()
+        {
+            Color bg = Files.Parse(App.Config.Color, Color.FromArgb(244, 241, 234));
+            bool light = Files.IsLight(bg);
+            Color ink = light ? Color.FromArgb(36, 33, 29) : Color.FromArgb(250, 252, 255);
+            Color mute = light ? Color.FromArgb(120, 113, 104) : Color.FromArgb(188, 205, 218);
+            Color head = bg; flow.ForeColor=ink;
+            BackColor = bg;
+            Opacity = Math.Max(0.6, Math.Min(1.0, App.Config.Opacity / 100.0));
+            header.BackColor = head;
+            title.ForeColor = ink;
+            title.BackColor = head;
+            countLabel.ForeColor = mute;
+            countLabel.BackColor = head;
+            flow.BackColor = bg;
+            empty.ForeColor = mute;
+            empty.BackColor = bg;
+            TopMost = App.Config.Topmost;
+            foreach (Control control in header.Controls)
+            {
+                Button button = control as Button;
+                if (button != null)
+                {
+                    button.BackColor = head;
+                    button.FlatAppearance.MouseOverBackColor=Files.Shift(head,light?-10:12);
+                    button.ForeColor = mute;
+                }
+            }
+            Invalidate();
+        }
+
+        public void ForceClose()
+        {
+            dead = true;
+            Close();
+        }
+
+        void ShowMenu(Control anchor)
+        {
+            ContextMenuStrip menu = MenuSkin.Make();
+            menu.Items.Add("打开文件夹",null,delegate {Files.Open(this,folder);});
+            menu.Items.Add("重命名",null,delegate { Rename(); });
+            menu.Items.Add(new ToolStripSeparator());
+            var align=new ToolStripMenuItem("图标对齐");
+            var grid=new AlignmentPicker(model.Alignment);
+            grid.Selected+=delegate(int choice){
+                model.Alignment=choice;
+                ArrangeTiles();
+                App.RequestSave();
+                menu.Close();
+            };
+            var popup=new ToolStripDropDownMenu {ShowImageMargin=false,ShowCheckMargin=false,Padding=Padding.Empty};
+            Palette.Round(popup);popup.Renderer=new MenuSkin(); align.DropDown=popup;
+            align.DropDownItems.Add(new ToolStripControlHost(grid){AutoSize=false,Size=grid.Size,Margin=Padding.Empty,Padding=Padding.Empty});
+            
+            menu.Items.Add(align);
+            var fit = new ToolStripMenuItem("自动适应大小");
+            fit.Checked = model.ManualWidth == 0;
+            fit.Click += delegate {
+                if(model.ManualWidth==0){
+                    model.ManualWidth=Width;
+                    model.ManualHeight=Height;
+                }else model.ManualWidth = model.ManualHeight = 0;
+                Fit(flow.Controls.Count);
+                SaveGeometry();
+            };
+            menu.Items.Add(fit);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("新建分区与设置",null,delegate {App.ShowAll();});
+            menu.Items.Add("解散分区", null, delegate { Dissolve(); });
+            if(anchor==null)menu.Show(Cursor.Position);
+            else menu.Show(anchor,new Point(anchor.Width,anchor.Height+4),ToolStripDropDownDirection.BelowLeft);
+        }
+
+        void Rename()
+        {
+            string name = FramePrompt.Ask(this,model.Name,false);
+            if (name == null) return;
+            name = name.Trim().Replace("\r", "").Replace("\n", "");
+            if (name.Length == 0) return;
+            if (name.Length > 16) name = name.Substring(0, 16);
+            model.Name = name;
+            title.Text = name;
+            Text = name;
+            App.RequestSave();
+        }
+
+        void Dissolve()
+        {
+            if(FramePrompt.Ask(this,model.Name,true)==null)return;
+            try{
+                string desk=Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                foreach(string entry in Directory.GetFileSystemEntries(folder))
+                    if(!Files.MoveInto(entry,desk))throw new IOException("文件未能移回桌面");
+                watcher.EnableRaisingEvents=false;
+                Directory.Delete(folder,false);
+            }catch(Exception ex){
+                watcher.EnableRaisingEvents=true;
+                Reload();
+                MessageBox.Show(this,"分区已保留，请检查剩余文件。\n"+ex.Message);
+                return;
+            }
+            dead=true;
+            App.RemoveFrame(model.Id);
+            App.Home.Invalidate();
+            Close();
+        }
+        void Reload()
+        {
+            List<FileSystemInfo> items = new List<FileSystemInfo>();
+            try
+            {
+                DirectoryInfo info = new DirectoryInfo(folder);
+                foreach (FileSystemInfo item in info.GetFileSystemInfos())
+                {
+                    if ((item.Attributes & FileAttributes.Hidden)!=0 && (item.Name.Equals("desktop.ini",StringComparison.OrdinalIgnoreCase)||item.Name.Equals("Thumbs.db",StringComparison.OrdinalIgnoreCase)||item.Name.StartsWith("~$"))) continue;
+                    items.Add(item);
+                }
+            }
+            catch { }
+            items.Sort(delegate(FileSystemInfo a, FileSystemInfo b)
+            {
+                bool ad = (a.Attributes & FileAttributes.Directory) != 0;
+                bool bd = (b.Attributes & FileAttributes.Directory) != 0;
+                if (ad != bd) return ad ? -1 : 1;
+                return string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase);
+            });
+
+            flow.SuspendLayout();
+            while (flow.Controls.Count > 0)
+            {
+                Control old = flow.Controls[0];
+                flow.Controls.Remove(old);
+                old.Dispose();
+            }
+            foreach (FileSystemInfo item in items)
+            {
+                flow.Controls.Add(new FileTile(item, this));
+            }
+            flow.ResumeLayout(false);
+            countLabel.Text = items.Count.ToString();
+            empty.Visible = items.Count == 0;
+            flow.Visible = items.Count > 0;
+            Fit(items.Count);
+        }
+
+        const int TileWidth=94, TileHeight=78, ChromeHeight=44;
+        void Fit(int count)
+        {
+            int rows=Math.Max(1,(count+3)/4);
+            int width=Math.Max(194,18+Math.Min(4,count)*TileWidth);
+            if(rows>4) width+=TileViewport.Rail;
+            int height=count==0 ? 140 : ChromeHeight+Math.Min(4,rows)*TileHeight+2;
+            if(model.ManualWidth>0 && model.ManualHeight>0){
+                width=model.ManualWidth;
+                height=model.ManualHeight;
+            }
+            Rectangle area=Screen.FromControl(this).WorkingArea;
+            ClientSize=new Size(Math.Min(width,area.Width-16),Math.Min(height,area.Height-16));
+            ArrangeTiles();
+            if(loaded) KeepOnScreen();
+        }
+
+        void ArrangeTiles()
+        {
+            int w=ClientSize.Width-Padding.Horizontal;
+            int n=flow.Controls.Count;
+            bool showCount=w>=218;
+            countLabel.Visible=showCount;
+            countLabel.Left=w-62;
+            title.Width=Math.Max(20,w-(showCount?80:46));
+            foreach(Button b in header.Controls.OfType<Button>()) b.Left=w-26;
+            int cols=Math.Max(1,w/TileWidth);
+            int h=ClientSize.Height-ChromeHeight;
+            if(((n+cols-1)/cols)*TileHeight>h){
+                w-=TileViewport.Rail;
+                cols=Math.Max(1,w/TileWidth);
+            }
+            int rows=(n+cols-1)/cols;
+            int alignment=Math.Max(0,Math.Min(8,model.Alignment));
+            int y=Math.Max(0,h-rows*TileHeight)*(alignment/3)/2;
+            flow.SuspendLayout();
+            flow.SetRange(rows*TileHeight,h);
+            for(int i=0;i<n;i++){
+                int row=i/cols;
+                int used=Math.Min(cols,n-row*cols);
+                int x=(w-used*TileWidth)*(alignment%3)/2;
+                flow.Controls[i].Location=new Point(x+2+(i%cols)*TileWidth,
+                    y+row*TileHeight-flow.Offset);
+            }
+            
+            flow.ResumeLayout(true);
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e){
+            if(flow==null||!flow.Wheel(e))base.OnMouseWheel(e);
+        }
+
+        int edge;
+        Point mouseStart;
+        Rectangle initial;
+        int EdgeAt(Point p)
+        {
+            int x=p.X<7?1:p.X>=Width-7?2:0;
+            int y=p.Y<7?4:p.Y>=Height-7?8:0;
+            if(x+y==0)return 0;
+            if(x==0)x=p.X<20?1:p.X>=Width-20?2:0;
+            if(y==0)y=p.Y<20?4:p.Y>=Height-20?8:0;
+            return x|y;
+        }
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if(e.Button!=MouseButtons.Left)return;
+            edge=EdgeAt(e.Location);
+            if(edge==0)return;
+            mouseStart=PointToScreen(e.Location);
+            initial=Bounds;
+            Capture=true;
+        }
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if(edge==0){
+                int hit=EdgeAt(e.Location);
+                Cursor=hit==0?Cursors.Default:hit<4?Cursors.SizeWE:hit==4||hit==8?Cursors.SizeNS:
+                    hit==5||hit==10?Cursors.SizeNWSE:Cursors.SizeNESW;
+                return;
+            }
+            Point p=PointToScreen(e.Location);
+            int dx=p.X-mouseStart.X, dy=p.Y-mouseStart.Y;
+            int l=initial.Left,r=initial.Right,t=initial.Top,b=initial.Bottom;
+            if((edge&1)!=0)l=Math.Min(l+dx,r-MinimumSize.Width);
+            if((edge&2)!=0)r=Math.Max(r+dx,l+MinimumSize.Width);
+            if((edge&4)!=0)t=Math.Min(t+dy,b-MinimumSize.Height);
+            if((edge&8)!=0)b=Math.Max(b+dy,t+MinimumSize.Height);
+            Bounds=Rectangle.FromLTRB(l,t,r,b);
+        }
+        void SaveGeometry()
+        {
+            model.X=Left;
+            model.Y=Top;
+            App.RequestSave();
+        }
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if(edge==0||Capture)return;
+            edge=0;
+            Cursor=Cursors.Default;
+            if(Size==initial.Size)return;
+            model.ManualWidth=Width;
+            model.ManualHeight=Height;
+            SaveGeometry();
+        }
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if(edge!=0)Capture=false;
+        }
+
+        void KeepOnScreen()
+        {
+            Rectangle area = Screen.FromControl(this).WorkingArea;
+            int x = Left;
+            int y = Top;
+            if (x + Width > area.Right) x = area.Right - Width - 8;
+            if (y + Height > area.Bottom) y = area.Bottom - Height - 8;
+            if (x < area.Left) x = area.Left + 8;
+            if (y < area.Top) y = area.Top + 8;
+            if (x != Left || y != Top) Location = new Point(x, y);
+        }
+
+        void BeginDrag(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            NativeRelease.Drag(Handle);
+            KeepOnScreen();
+            model.X = Left;
+            model.Y = Top;
+            App.RequestSave();
+        }
+
+        void OnDragEnter(object sender, DragEventArgs e)
+        {
+            if ((e.AllowedEffect & DragDropEffects.Move)!=0 && e.Data.GetDataPresent(DataFormats.FileDrop))
+            {
+                e.Effect = DragDropEffects.Move;
+                hot = true;
+                Invalidate();
+            }
+        }
+
+        void OnDragOver(object sender, DragEventArgs e)
+        {
+            if ((e.AllowedEffect & DragDropEffects.Move)!=0 && e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Move;
+        }
+
+        void OnDragLeave(object sender, EventArgs e)
+        {
+            Point point = PointToClient(Cursor.Position);
+            if (!ClientRectangle.Contains(point))
+            {
+                hot = false;
+                Invalidate();
+            }
+        }
+
+        void OnDragDrop(object sender, DragEventArgs e)
+        {
+            hot = false;
+            Invalidate();
+            if((e.AllowedEffect & DragDropEffects.Move)==0){e.Effect=DragDropEffects.None;return;}
+            string[] paths = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (paths == null) return;
+            Dictionary<string,Point> snapshot=null;
+            try{snapshot=DesktopView.Snapshot();}catch(Exception ex){System.Diagnostics.Debug.WriteLine(ex);}
+            int failed = 0;
+            foreach (string path in paths)
+            {
+                try
+                {
+                    if (!Files.MoveInto(path, folder,snapshot)) continue;
+                }
+                catch
+                {
+                    failed++;
+                }
+            }
+            if(failed>0)MessageBox.Show(this,failed+" 个文件未能移入，请检查原位置。");
+            Reload();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            if(!hot)return;
+            Color line = Color.FromArgb(69,186,163);
+            using (Pen pen = new Pen(line, 2f))
+            using (GraphicsPath path = RoundPath(new Rectangle(1, 1, Width - 3, Height - 3), 11))
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.DrawPath(pen, path);
+            }
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            
+            if (flow != null && empty != null) ArrangeTiles();
+            Invalidate();
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            if (watcher != null)
+            {
+                watcher.EnableRaisingEvents = false;
+                watcher.Dispose();
+            }
+            if (refreshTimer != null) refreshTimer.Dispose();
+            base.OnFormClosed(e);
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (!dead && !App.Exiting && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                Hide();
+                return;
+            }
+            base.OnFormClosing(e);
+        }
+
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd,int attribute,ref int value,int length);
+        public static void SmoothCorners(IntPtr hwnd)
+        {
+            int round=2, noOutline=-2;
+            DwmSetWindowAttribute(hwnd,33,ref round,4);
+            DwmSetWindowAttribute(hwnd,34,ref noOutline,4);
+        }
+        public static GraphicsPath RoundPath(Rectangle bounds, int radius)
+        {
+            int d = radius * 2;
+            GraphicsPath path = new GraphicsPath();
+            if (bounds.Width < d || bounds.Height < d)
+            {
+                path.AddRectangle(bounds);
+                return path;
+            }
+            path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
+            path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
+            path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
+            path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
+    }
+
+    class FileTile : Panel
+    {
+        public string FullPath;
+        Bitmap bitmap;
+        bool pressed;
+        Point pressAt;
+        FrameForm owner;
+
+        public FileTile(FileSystemInfo item, FrameForm owner)
+        {
+            this.owner = owner;
+            FullPath = item.FullName;
+            Width = 90;
+            Height = 78;
+            Margin = new Padding(2,0,2,0);
+            Cursor = Cursors.Hand;
+            BackColor = Color.Transparent;
+
+            PictureBox picture = new PictureBox();
+            picture.SetBounds(29, 4, 32, 32);
+            picture.SizeMode = PictureBoxSizeMode.Zoom;
+            bitmap = Files.LoadIcon(item.FullName);
+            picture.Image = bitmap;
+            picture.BackColor = Color.Transparent;
+            Controls.Add(picture);
+
+            Label label = new Label();
+            string text = item.Extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase) ? Path.GetFileNameWithoutExtension(item.Name) : item.Name;
+            label.Text = text;
+            label.SetBounds(2, 38, 86, 36);
+            label.TextAlign = ContentAlignment.TopCenter;
+            label.AutoEllipsis = true;
+            label.UseMnemonic=false; label.Font = new Font("Microsoft YaHei UI", 12,GraphicsUnit.Pixel);
+            label.BackColor = Color.Transparent;
+            Controls.Add(label);
+
+            Hook(this);
+            Hook(picture);
+            Hook(label);
+        }
+
+        void Hook(Control control)
+        {
+            control.MouseDown += OnDown;
+            control.MouseMove += OnMove;
+            control.MouseUp += OnUp;
+            control.MouseEnter+=delegate {BackColor=Files.Shift(owner.BackColor, Files.IsLight(owner.BackColor)?-13:18);};
+            control.MouseLeave+=delegate {BackColor=Color.Transparent;};
+        }
+
+        void OnDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Right)
+            {
+                ShowMenu();
+                return;
+            }
+            if (e.Button != MouseButtons.Left) return;
+            if (e.Clicks >= 2)
+            {
+                OpenItem();
+                pressed = false;
+                return;
+            }
+            pressed = true;
+            pressAt = e.Location;
+        }
+
+        void OnMove(object sender, MouseEventArgs e)
+        {
+            if (!pressed || e.Button != MouseButtons.Left) return;
+            if (Math.Abs(e.X - pressAt.X) < 6 && Math.Abs(e.Y - pressAt.Y) < 6) return;
+            pressed = false;
+            var data=new DataObject();
+            data.SetData(DataFormats.FileDrop,new string[]{FullPath});
+            DoDragDrop(data,DragDropEffects.Move);
+        }
+
+        void OnUp(object sender, MouseEventArgs e)
+        {
+            pressed = false;
+        }
+
+        void OnOpen(object sender, MouseEventArgs e)
+        {
+            OpenItem();
+        }
+
+        void OpenItem()
+        {
+            Files.Open(owner,FullPath);
+        }
+
+        void ShowMenu()
+        {
+            ContextMenuStrip menu = MenuSkin.Make();
+            menu.Items.Add("打开", null, delegate { OpenItem(); });
+            menu.Items.Add("在文件夹中显示",null,delegate {
+                try{System.Diagnostics.Process.Start("explorer.exe","/select,\""+FullPath+"\"");}
+                catch(Exception ex){MessageBox.Show(owner,ex.Message,"无法打开文件夹");}
+            });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("移回桌面", null, delegate
+            {
+                try
+                {
+                    string desk = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
+                    Files.MoveInto(FullPath, desk);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(owner, ex.Message, "桌面分区");
+                }
+            });
+            menu.Show(this, PointToClient(Cursor.Position));
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && bitmap != null)
+            {
+                bitmap.Dispose();
+                bitmap = null;
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    static class NativeRelease
+    {
+        [DllImport("user32.dll")]
+        static extern bool ReleaseCapture();
+
+        [DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
+
+        public static void Drag(IntPtr handle)
+        {
+            ReleaseCapture();
+            SendMessage(handle, 0xA1, 2, 0);
+        }
+    }
+
+    static class Program
+    {
+        [STAThread]
+        static void Main()
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            bool created;
+            using (Mutex mutex = new Mutex(true, @"Local\DeskPartitions.Main", out created))
+            {
+                if (!created)
+                {
+                    EventWaitHandle signal;
+                    if(EventWaitHandle.TryOpenExisting(@"Local\DeskPartitions.Show",out signal))using(signal)signal.Set();
+                    return;
+                }
+                var signalShow=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\DeskPartitions.Show");
+                try{App.Start();}catch(Exception ex){
+                    MessageBox.Show("未能加载分区，文件仍保存在原目录。"+Environment.NewLine+ex.Message,"桌面分区");
+                    return;
+                }
+                var timer=new System.Windows.Forms.Timer{Interval=250};
+                timer.Tick+=delegate {if(signalShow.WaitOne(0))App.ShowAll();App.Tick();};
+                timer.Start();
+                Application.Run(App.Home);
+            }
+        }
+    }
+}
