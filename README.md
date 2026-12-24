@@ -1,29 +1,27 @@
 # DeskPartitions · 桌面分区
 
-把不同项目的文件放在桌面上的独立分区里。可以拖动标题调整位置，拖动边角改变大小，按 Win+D 查看桌面上的分区。
+一个项目，一个分区。把文件拖进对应的框，按 Win+D 回到桌面就能找到。支持自由缩放、九宫格对齐和背景透明度调节。
 
-[下载 Windows 版](https://github.com/billowssun/DeskPartitions/releases/latest) · [反馈问题](https://github.com/billowssun/DeskPartitions/issues) · [MIT License](LICENSE)
+[下载最新版本](https://github.com/billowssun/DeskPartitions/releases/latest) · [反馈问题](https://github.com/billowssun/DeskPartitions/issues) · [MIT License](LICENSE)
 
-## 开始使用
+## 桌面分区 · Windows 11
 
-适用于 Windows 11 和 .NET Framework 4.8。中文界面，免安装，无需管理员权限。
+两个版本任选一个。
 
-1. 下载 `DeskPartitions.exe`，或解压 Windows ZIP 后运行其中的同名程序。启用开机启动前，请先将程序放到固定目录。
-2. 输入项目名，按 Enter 建立分区。将文件或文件夹拖入分区，双击打开。
-3. 右键空白处可重命名、选择九宫格对齐或切换自动尺寸。支持深浅背景、不透明度和置顶设置。
-4. 关闭设置面板后程序留在托盘。双击托盘图标重新打开，右键可退出。
+- **安装版 [DeskPartitions-v1.1.0-Setup.exe](https://github.com/billowssun/DeskPartitions/releases/download/v1.1.0/DeskPartitions-v1.1.0-Setup.exe)**　适合固定电脑和 v1.0.0 老用户。支持开始菜单、可选桌面快捷方式、开机启动和系统卸载。数据保留在 `%APPDATA%\桌面分区`。
+- **绿色版 [DeskPartitions-v1.1.0-Portable.zip](https://github.com/billowssun/DeskPartitions/releases/download/v1.1.0/DeskPartitions-v1.1.0-Portable.zip)**　完整解压到可写目录，运行 `DeskPartitions-Portable.exe`。设置与文件保存在同级 `Data` 文件夹。绿色版不注册开机启动。
 
-## 文件放在哪里
+**拖入分区会移动原文件。** 绿色版请连同 Data 一起备份或搬迁，切勿直接删除整个目录。两版数据独立，切换不会自动转移文件。
 
-**拖入分区会移动原文件。** 原路径会改变，依赖原路径的快捷方式、同步和文档链接可能受影响。首次使用建议用副本试一下。
+从 v1.0.0 升级请先取消旧版开机启动，从托盘退出并备份数据，然后安装 Setup。安装向导为英文，应用界面为中文。下载文件未签名，可使用 SHA256SUMS.txt 校验。
 
-- 文件保存在 `%APPDATA%\桌面分区\frames`，每个分区有独立目录。右键分区，选择「打开文件夹」即可访问。
-- 右键文件选择「移回桌面」，或解散分区批量移回。遇到同名文件会保留两份。原图标位置被占用、开启了自动排列或显示器布局改变时，可能无法复位。
-- 设置保存在 `%APPDATA%\桌面分区\config.json`，备份只包含配置。**不要直接清空数据目录**。停用前先移回文件，关闭开机启动，退出程序后再删除 EXE。
-- 升级前先从托盘退出正在运行的版本，备份整个数据目录，再替换程序。请勿同时运行多个版本。
+## 使用与卸载
 
-## 从源码构建
+1. 输入项目名，回车建立分区。双击文件打开，右键文件可移回桌面。解散分区时会移回框内文件，同名文件保留两份。开启自动排列或原位置被占用时，图标可能无法复位。
+2. 拖动标题移动分区，拖动边角改变大小。右键空白处切换自动尺寸、设置对齐或打开实际文件夹。
+3. 设置面板关闭后程序留在托盘。双击托盘图标重新打开，右键退出。切换版本前请先退出。
+4. 安装版在 Windows「设置 → 应用 → 安装的应用」中卸载，用户数据不会被卸载程序删除。绿色版请先把文件移回桌面，备份并确认 Data 中没有需要的内容后再删除程序。不要从压缩包内直接运行。
 
-在 Windows PowerShell 中进入仓库根目录，运行 `.\build.ps1`。脚本调用 .NET Framework 自带的 C# 编译器，从 `src/icon.b64` 还原图标，在 `dist` 生成 EXE、ZIP 和 SHA-256 校验清单。无需下载第三方依赖。
+## 构建
 
-发布文件未进行代码签名。可用 `Get-FileHash .\DeskPartitions.exe -Algorithm SHA256` 与发布页的 `SHA256SUMS.txt` 比对。
+安装 .NET Framework 4.8 和 Inno Setup 6，在 Windows PowerShell 中运行 `.\build.ps1`。非默认路径可设置环境变量 ISCC 指向 ISCC.exe。产物在 dist 中，使用 `Get-FileHash 文件名 -Algorithm SHA256` 对照校验清单。

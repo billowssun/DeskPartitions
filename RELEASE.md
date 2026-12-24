@@ -1,12 +1,10 @@
 ## 桌面分区 · Windows 11
 
-将项目文件拖入独立分区，按 Win+D 查看。支持自由缩放、九宫格对齐、背景与透明度调节，以及移回桌面时恢复图标位置。
+两个版本任选一个。
 
-### 下载
-- **DeskPartitions.exe** — 免安装，放在固定目录后双击运行。
-- **DeskPartitions-v1.0.0-Windows.zip** — 同一程序，附使用说明和 MIT 许可证。
-- **SHA256SUMS.txt** — 文件完整性校验清单。
+- **安装版 [DeskPartitions-v1.1.0-Setup.exe](https://github.com/billowssun/DeskPartitions/releases/download/v1.1.0/DeskPartitions-v1.1.0-Setup.exe)**　适合固定电脑和 v1.0.0 老用户。支持开始菜单、可选桌面快捷方式、开机启动和系统卸载。数据保留在 `%APPDATA%\桌面分区`。
+- **绿色版 [DeskPartitions-v1.1.0-Portable.zip](https://github.com/billowssun/DeskPartitions/releases/download/v1.1.0/DeskPartitions-v1.1.0-Portable.zip)**　完整解压到可写目录，运行 `DeskPartitions-Portable.exe`。设置与文件保存在同级 `Data` 文件夹。绿色版不注册开机启动。
 
-**注意**　拖入分区会移动原文件。停用前请先通过「移回桌面」或「解散分区」取回文件。请勿删除应用数据目录。已在运行旧版本时，先从托盘退出再启动本版。
+**拖入分区会移动原文件。** 绿色版请连同 Data 一起备份或搬迁，切勿直接删除整个目录。两版数据独立，切换不会自动转移文件。
 
-程序未进行代码签名。 [使用说明](https://github.com/billowssun/DeskPartitions/blob/v1.0.0/README.md)
+从 v1.0.0 升级请先取消旧版开机启动，从托盘退出并备份数据，然后安装 Setup。安装向导为英文，应用界面为中文。下载文件未签名，可使用 SHA256SUMS.txt 校验。

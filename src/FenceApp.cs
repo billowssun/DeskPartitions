@@ -12,7 +12,7 @@ using System.Windows.Forms;
 using Microsoft.VisualBasic;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
 [assembly: System.Reflection.AssemblyProduct("DeskPartitions")]
 [assembly: System.Reflection.AssemblyTitle("桌面分区")]
 
@@ -84,7 +84,11 @@ namespace DesktopFences
     {
         public static string Root()
         {
+#if PORTABLE
+            string dir = Path.Combine(Application.StartupPath, "Data");
+#else
             string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "桌面分区");
+#endif
             Directory.CreateDirectory(dir);
             return dir;
         }
@@ -413,6 +417,13 @@ namespace DesktopFences
         }
     }
 
+#if PORTABLE
+    static class Startup
+    {
+        public static bool IsEnabled(){return false;}
+        public static void SetEnabled(bool enabled){}
+    }
+#else
     static class Startup
     {
         const string ValueName = "桌面分区";
@@ -424,7 +435,7 @@ namespace DesktopFences
             {
                 if (key == null) return false;
                 string value = key.GetValue(ValueName) as string;
-                return !string.IsNullOrEmpty(value);
+                return string.Equals(value,"\""+Application.ExecutablePath+"\"",StringComparison.OrdinalIgnoreCase);
             }
         }
 
@@ -439,6 +450,7 @@ namespace DesktopFences
         }
     }
 
+#endif
     static class App
     {
         public static AppConfig Config;
@@ -601,7 +613,11 @@ namespace DesktopFences
             menu.Opening+=delegate {auto.Checked=Config.Autostart;}; auto.CheckOnClick = true;
             auto.Checked = Startup.IsEnabled();
             auto.Click += delegate { Startup.SetEnabled(auto.Checked); Config.Autostart = auto.Checked; Home.Invalidate(); RequestSave(); };
+#if !PORTABLE
             menu.Items.Add(auto);
+#else
+            auto.Dispose();
+#endif
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("退出", null, delegate { Exit(); });
             tray.ContextMenuStrip = menu;
@@ -842,8 +858,13 @@ namespace DesktopFences
             T(g,cfg.Opacity+"%",308,251,14,ink);
             Box(g,Color.FromArgb(65,muted),28,297,320,1,1);
             T(g,"固定在最前",28,319,14,ink);
+#if PORTABLE
+            T(g,"绿色版  ·  数据保存在程序旁的 Data 目录",28,363,13,muted);
+            Toggle(g,318,cfg.Topmost);
+#else
             T(g,"开机自动启动",28,363,14,ink);
             Toggle(g,318,cfg.Topmost);Toggle(g,362,cfg.Autostart);
+#endif
         }
         int Hit(int x,int y){
             if(x>=320&&x<=352&&y>=27&&y<=59)return 1;
@@ -851,7 +872,9 @@ namespace DesktopFences
             if(y>=191&&y<=231&&x>=26&&x<=348)return 10+(x-26)/47;
             if(y>=245&&y<=278&&x>=98&&x<=300)return 3;
             if(x>=28&&x<=348&&y>=312&&y<=346)return 4;
+#if !PORTABLE
             if(x>=28&&x<=348&&y>=356&&y<=390)return 5;
+#endif
             return -1;
         }
         protected override void OnMouseMove(MouseEventArgs e){
