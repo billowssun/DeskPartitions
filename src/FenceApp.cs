@@ -12,7 +12,7 @@ using System.Windows.Forms;
 using Microsoft.VisualBasic;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.1.0")]
 [assembly: System.Reflection.AssemblyProduct("DeskPartitions")]
 [assembly: System.Reflection.AssemblyTitle("桌面分区")]
 
@@ -295,6 +295,7 @@ namespace DesktopFences
     static class Files
     {
         public static void Open(Form owner,string path){
+            Environment.SetEnvironmentVariable("ELECTRON_RUN_AS_NODE",null);
             try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path){UseShellExecute=true});}
             catch(Exception ex){MessageBox.Show(owner,ex.Message,"无法打开");}
         }
@@ -1516,6 +1517,17 @@ namespace DesktopFences
             }
         }
 
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= 0x00000080; // WS_EX_TOOLWINDOW: keep partition frames out of Alt+Tab
+                cp.ExStyle &= ~0x00040000; // clear WS_EX_APPWINDOW
+                return cp;
+            }
+        }
+
         protected override void OnSizeChanged(EventArgs e)
         {
             base.OnSizeChanged(e);
@@ -1720,6 +1732,7 @@ namespace DesktopFences
         [STAThread]
         static void Main()
         {
+            Environment.SetEnvironmentVariable("ELECTRON_RUN_AS_NODE", null);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             bool created;
