@@ -12,7 +12,7 @@ using System.Windows.Forms;
 using Microsoft.VisualBasic;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.1.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.2.0")]
 [assembly: System.Reflection.AssemblyProduct("DeskPartitions")]
 [assembly: System.Reflection.AssemblyTitle("桌面分区")]
 
@@ -1752,7 +1752,8 @@ namespace DesktopFences
                 var timer=new System.Windows.Forms.Timer{Interval=250};
                 timer.Tick+=delegate {if(signalShow.WaitOne(0))App.ShowAll();App.Tick();};
                 timer.Start();
-                Application.Run(App.Home);
+                if (App.Config.Frames.Count == 0) App.Home.Show();
+                Application.Run();
             }
         }
     }
