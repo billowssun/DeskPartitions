@@ -12,7 +12,7 @@ using System.Windows.Forms;
 using Microsoft.VisualBasic;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.1.0")]
 [assembly: System.Reflection.AssemblyProduct("DeskPartitions")]
 [assembly: System.Reflection.AssemblyTitle("桌面分区")]
 
@@ -865,6 +865,7 @@ namespace DesktopFences
         }
 
         public static void Tick(){DesktopView.Follow(frames);Desk.Tick();}
+        public static void RefreshHome(){if(Home!=null&&!Home.IsDisposed)Home.Invalidate();}
         public static void ShowAll()
         {
             foreach(FrameForm frame in frames){
@@ -1061,6 +1062,205 @@ namespace DesktopFences
         }
     }
 
+    [DataContract]
+    sealed class ReleaseInfo
+    {
+        [DataMember(Name="tag_name")] public string Tag{get;set;}
+        [DataMember(Name="body")] public string Body{get;set;}
+        [DataMember(Name="html_url")] public string Url{get;set;}
+        [DataMember(Name="assets")] public ReleaseAsset[] Assets{get;set;}
+    }
+    [DataContract]
+    sealed class ReleaseAsset
+    {
+        [DataMember(Name="name")] public string Name{get;set;}
+        [DataMember(Name="browser_download_url")] public string Url{get;set;}
+    }
+
+    static class Updater
+    {
+        const string ApiUrl="https://api.github.com/repos/billowssun/DeskPartitions/releases/latest";
+        const string TrustedPrefix="https://github.com/billowssun/DeskPartitions/";
+        static ReleaseInfo latest;
+        static Version latestVer;
+        static bool busy;
+        public static bool Busy{get{return busy;}}
+        public static bool HasUpdate{get{return latest!=null&&latestVer!=null&&latestVer>Current();}}
+        public static string Status="当前 v"+CurrentText();
+        public static string Action{get{return busy?"":(HasUpdate?"立即更新":"检查更新");}}
+
+        public static Version Current(){return System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;}
+        public static string CurrentText(){Version v=Current();return v.Major+"."+v.Minor+"."+v.Build;}
+
+        static void Post(Control ui,Action work){
+            if(ui!=null&&!ui.IsDisposed&&ui.IsHandleCreated)ui.BeginInvoke(work);
+            else work();
+        }
+        static System.Net.HttpWebRequest OpenGet(string url){
+            System.Net.ServicePointManager.SecurityProtocol|=(System.Net.SecurityProtocolType)3072;
+            var req=(System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            req.UserAgent="DeskPartitions/"+CurrentText();
+            req.Accept="application/vnd.github+json";
+            req.Timeout=12000;
+            req.ReadWriteTimeout=20000;
+            return req;
+        }
+        static bool Trusted(string url){return url!=null&&url.StartsWith(TrustedPrefix,StringComparison.OrdinalIgnoreCase);}
+        static Version ParseVersion(string tag){
+            if(string.IsNullOrWhiteSpace(tag))return null;
+            string s=tag.Trim();
+            if(s.StartsWith("v",StringComparison.OrdinalIgnoreCase))s=s.Substring(1);
+            Version v;
+            return Version.TryParse(s,out v)?v:null;
+        }
+        static string Sha256(string path){
+            using(var sha=System.Security.Cryptography.SHA256.Create())
+            using(var fs=File.OpenRead(path))
+                return BitConverter.ToString(sha.ComputeHash(fs)).Replace("-","").ToLowerInvariant();
+        }
+        static void Download(string url,string target){
+            if(!Trusted(url))throw new IOException("下载地址不受信任");
+            using(var resp=OpenGet(url).GetResponse())
+            using(var src=resp.GetResponseStream())
+            using(var dst=File.Create(target)){
+                byte[] buf=new byte[65536];
+                int n;
+                while((n=src.Read(buf,0,buf.Length))>0)dst.Write(buf,0,n);
+            }
+        }
+        static string ReadText(string url){
+            if(!Trusted(url))throw new IOException("校验地址不受信任");
+            using(var resp=OpenGet(url).GetResponse())
+            using(var reader=new StreamReader(resp.GetResponseStream(),System.Text.Encoding.UTF8))
+                return reader.ReadToEnd();
+        }
+        static string ExpectedHash(string sumsText,string fileName){
+            foreach(string raw in sumsText.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries)){
+                string[] parts=raw.Trim().Split(new[]{' ','\t'},StringSplitOptions.RemoveEmptyEntries);
+                if(parts.Length>=2&&string.Equals(parts[1].TrimStart('*'),fileName,StringComparison.OrdinalIgnoreCase))
+                    return parts[0].ToLowerInvariant();
+            }
+            return null;
+        }
+
+        public static void Click(Form owner){
+            if(busy)return;
+            if(HasUpdate)Install(owner);
+            else Check(owner);
+        }
+
+        public static void Check(Form owner){
+            if(busy)return;
+            busy=true;
+            Status="正在检查更新…";
+            App.RefreshHome();
+            ThreadPool.QueueUserWorkItem(delegate{
+                string nextStatus="检查失败，请稍后重试";
+                ReleaseInfo found=null;
+                Version foundVer=null;
+                try{
+                    using(var resp=OpenGet(ApiUrl).GetResponse())
+                    using(var stream=resp.GetResponseStream()){
+                        var ser=new DataContractJsonSerializer(typeof(ReleaseInfo));
+                        found=(ReleaseInfo)ser.ReadObject(stream);
+                    }
+                    foundVer=found!=null?ParseVersion(found.Tag):null;
+                    if(foundVer==null)throw new IOException("版本号无法识别");
+                    if(foundVer>Current())nextStatus="发现新版本 v"+foundVer.Major+"."+foundVer.Minor+"."+foundVer.Build;
+                    else{nextStatus="已是最新 v"+CurrentText();found=null;foundVer=null;}
+                }catch(Exception ex){
+                    System.Diagnostics.Debug.WriteLine(ex);
+                }
+                Post(owner,delegate{
+                    latest=found;
+                    latestVer=foundVer;
+                    Status=nextStatus;
+                    busy=false;
+                    App.RefreshHome();
+                });
+            });
+        }
+
+        static void Install(Form owner){
+            if(latest==null||latestVer==null||latest.Assets==null)return;
+            string ver=latestVer.Major+"."+latestVer.Minor+"."+latestVer.Build;
+#if PORTABLE
+            string assetName="DeskPartitions-v"+ver+"-Portable.zip";
+#else
+            string assetName="DeskPartitions-v"+ver+"-Setup.exe";
+#endif
+            ReleaseAsset pkg=latest.Assets.FirstOrDefault(a=>string.Equals(a.Name,assetName,StringComparison.OrdinalIgnoreCase));
+            ReleaseAsset sums=latest.Assets.FirstOrDefault(a=>string.Equals(a.Name,"SHA256SUMS.txt",StringComparison.OrdinalIgnoreCase));
+            if(pkg==null||!Trusted(pkg.Url)){
+                if(latest.Url!=null&&Trusted(latest.Url))Files.Open(owner,latest.Url);
+                return;
+            }
+            string notes=(latest.Body??"").Trim();
+            if(notes.Length>420)notes=notes.Substring(0,420)+"…";
+            string msg="发现新版本 v"+ver+"（当前 v"+CurrentText()+"）。\n\n"+(notes.Length>0?notes+"\n\n":"")+"是否下载并立即更新？";
+            if(MessageBox.Show(owner,msg,"桌面分区更新",MessageBoxButtons.YesNo,MessageBoxIcon.Information,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+
+            busy=true;
+            Status="正在下载 v"+ver+"…";
+            App.RefreshHome();
+            string tempFile=Path.Combine(Path.GetTempPath(),assetName);
+            string exePath=Application.ExecutablePath;
+            int pid=System.Diagnostics.Process.GetCurrentProcess().Id;
+            ThreadPool.QueueUserWorkItem(delegate{
+                string error=null;
+                string scriptPath=Path.Combine(Path.GetTempPath(),"dp-upd-"+pid+".ps1");
+                try{
+                    Download(pkg.Url,tempFile);
+                    if(sums!=null&&Trusted(sums.Url)){
+                        string want=ExpectedHash(ReadText(sums.Url),assetName);
+                        if(want==null||!string.Equals(Sha256(tempFile),want,StringComparison.OrdinalIgnoreCase))
+                            throw new IOException("安装包校验失败");
+                    }
+                    string safeTemp=tempFile.Replace("'","''");
+                    string safeExe=exePath.Replace("'","''");
+                    string safeScript=scriptPath.Replace("'","''");
+#if PORTABLE
+                    string tempDir=Path.Combine(Path.GetTempPath(),"dp-upd-"+pid).Replace("'","''");
+                    string script="Wait-Process -Id "+pid+" -Timeout 10 -ErrorAction SilentlyContinue\r\n"
+                        +"Remove-Item -LiteralPath '"+tempDir+"' -Recurse -Force -ErrorAction SilentlyContinue\r\n"
+                        +"Expand-Archive -LiteralPath '"+safeTemp+"' -DestinationPath '"+tempDir+"' -Force\r\n"
+                        +"Copy-Item -LiteralPath '"+tempDir+"\\DeskPartitions-Portable.exe' -Destination '"+safeExe+"' -Force\r\n"
+                        +"Remove-Item -LiteralPath '"+tempDir+"' -Recurse -Force -ErrorAction SilentlyContinue\r\n"
+                        +"Remove-Item -LiteralPath '"+safeTemp+"' -Force -ErrorAction SilentlyContinue\r\n"
+                        +"Start-Process explorer.exe -ArgumentList ('\"' + '"+safeExe+"' + '\"')\r\n"
+                        +"Remove-Item -LiteralPath '"+safeScript+"' -Force -ErrorAction SilentlyContinue\r\n";
+#else
+                    string script="Wait-Process -Id "+pid+" -Timeout 10 -ErrorAction SilentlyContinue\r\n"
+                        +"$p = Start-Process -FilePath '"+safeTemp+"' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru\r\n"
+                        +"Remove-Item -LiteralPath '"+safeTemp+"' -Force -ErrorAction SilentlyContinue\r\n"
+                        +"if ($p.ExitCode -eq 0) { Start-Process explorer.exe -ArgumentList ('\"' + '"+safeExe+"' + '\"') }\r\n"
+                        +"Remove-Item -LiteralPath '"+safeScript+"' -Force -ErrorAction SilentlyContinue\r\n";
+#endif
+                    File.WriteAllText(scriptPath,script,new System.Text.UTF8Encoding(true));
+                    var psi=new System.Diagnostics.ProcessStartInfo("powershell.exe","-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File \""+scriptPath+"\""){
+                        CreateNoWindow=true,
+                        UseShellExecute=false
+                    };
+                    System.Diagnostics.Process.Start(psi);
+                }catch(Exception ex){
+                    error=ex.Message;
+                    try{if(File.Exists(tempFile))File.Delete(tempFile);}catch{}
+                    try{if(File.Exists(scriptPath))File.Delete(scriptPath);}catch{}
+                }
+                Post(owner,delegate{
+                    busy=false;
+                    if(error!=null){
+                        Status="更新失败："+error;
+                        App.RefreshHome();
+                        MessageBox.Show(owner,"更新失败："+error,"桌面分区",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+                    }else{
+                        App.Exit();
+                    }
+                });
+            });
+        }
+    }
+
     class HomeForm : Form
     {
         static Color ink=Color.FromArgb(30,42,47), muted=Color.FromArgb(95,108,114), teal=Color.FromArgb(21,113,102);
@@ -1086,7 +1286,7 @@ namespace DesktopFences
             StartPosition=FormStartPosition.CenterScreen;
             DoubleBuffered=true;
             BackColor=Palette.Paper;
-            ClientSize=new Size(376,416);
+            ClientSize=new Size(376,456);
             HandleCreated+=delegate {FrameForm.SmoothCorners(Handle);};
             input.BorderStyle=BorderStyle.None;
             input.BackColor=C("#F3F6F6");
@@ -1169,6 +1369,13 @@ namespace DesktopFences
             T(g,"开机自动启动",28,363,14,ink);
             Toggle(g,318,cfg.Topmost);Toggle(g,362,cfg.Autostart);
 #endif
+            Box(g,Color.FromArgb(45,muted),28,404,320,1,1);
+            T(g,Updater.Status,28,419,12,Updater.HasUpdate?teal:muted);
+            string action=Updater.Action;
+            if(action.Length>0){
+                using(var f=new Font("Microsoft YaHei UI",12,Updater.HasUpdate?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel))
+                    TextRenderer.DrawText(g,action,f,new Rectangle(248,414,100,24),hover==6?Palette.Accent:teal,TextFormatFlags.Right|TextFormatFlags.VerticalCenter|TextFormatFlags.NoPadding);
+            }
         }
         int Hit(int x,int y){
             if(x>=320&&x<=352&&y>=27&&y<=59)return 1;
@@ -1179,6 +1386,7 @@ namespace DesktopFences
 #if !PORTABLE
             if(x>=28&&x<=348&&y>=356&&y<=390)return 5;
 #endif
+            if(!Updater.Busy&&x>=248&&x<=348&&y>=410&&y<=444)return 6;
             return -1;
         }
         protected override void OnMouseMove(MouseEventArgs e){
@@ -1198,6 +1406,7 @@ namespace DesktopFences
             else if(h==3){sliding=true;Capture=true;OnMouseMove(e);}
             else if(h==4){cfg.Topmost=!cfg.Topmost;App.ApplyTopmost();}
             else if(h==5){Startup.SetEnabled(!cfg.Autostart);cfg.Autostart=Startup.IsEnabled();App.RequestSave();}
+            else if(h==6){Updater.Click(this);}
             else if(h==16){
                 using(var d=new ColorDialog{FullOpen=true,Color=C(cfg.Color)})
                     if(d.ShowDialog(this)==DialogResult.OK){cfg.Color=Files.ToHex(d.Color);App.ApplyStyle();}
