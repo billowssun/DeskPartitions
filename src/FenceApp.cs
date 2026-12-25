@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -12,7 +12,7 @@ using System.Windows.Forms;
 using Microsoft.VisualBasic;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.1.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.0.0")]
 [assembly: System.Reflection.AssemblyProduct("DeskPartitions")]
 [assembly: System.Reflection.AssemblyTitle("桌面分区")]
 
@@ -40,8 +40,8 @@ namespace DesktopFences
         [DllImport("user32.dll")]
         public static extern bool DestroyIcon(IntPtr hIcon);
 
-        [DllImport("shell32.dll")]
-        public static extern void SHChangeNotify(uint eventId, uint flags, IntPtr item1, IntPtr item2);
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        public static extern void SHChangeNotify(uint eventId, uint flags, string item1, IntPtr item2);
     }
 
     [DataContract]
@@ -54,6 +54,7 @@ namespace DesktopFences
         [DataMember] public int ManualWidth;
         [DataMember] public int ManualHeight;
         [DataMember] public int Alignment;
+        [DataMember] public List<string> Items = new List<string>();
     }
 
     [DataContract]
@@ -65,7 +66,6 @@ namespace DesktopFences
         [DataMember] public int Opacity;
         [DataMember] public bool ToldTray;
         [DataMember] public List<FrameModel> Frames;
-        [DataMember] public List<IconSpot> Positions;
 
         public static AppConfig CreateDefault()
         {
@@ -98,24 +98,19 @@ namespace DesktopFences
             return Path.Combine(Root(), "config.json");
         }
 
-        public static string FrameFolder(string id)
-        {
-            string dir = Path.Combine(Root(), "frames", id);
-            Directory.CreateDirectory(dir);
-            return dir;
-        }
-
         static AppConfig ReadConfig(string path)
         {
             var ser=new DataContractJsonSerializer(typeof(AppConfig));
             using(var fs=File.OpenRead(path)){
                 var cfg=(AppConfig)ser.ReadObject(fs);
                 if(cfg==null||cfg.Frames==null)throw new InvalidDataException();
+                var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach(var f in cfg.Frames){
                     Guid id;
                     if(f==null||!Guid.TryParseExact(f.Id,"N",out id))throw new InvalidDataException();
                     if(string.IsNullOrWhiteSpace(f.Name))f.Name="未命名分区";
                     if(f.Alignment<0||f.Alignment>8)f.Alignment=0;
+                    f.Items=(f.Items??new List<string>()).Where(i=>Desk.Valid(i)&&seen.Add(i)).ToList();
                 }
                 cfg.Color=Files.ToHex(Files.Parse(cfg.Color,Color.FromArgb(244,241,234)));
                 if(cfg.Opacity<60||cfg.Opacity>100)cfg.Opacity=96;
@@ -155,6 +150,8 @@ namespace DesktopFences
         }
     }
 
+    // The icon layer of the desktop. Files are never moved to hide them: this view is only told
+    // which entries not to draw, so every file dialog still finds them in the desktop folder.
     public static class DesktopView
     {
         [ComImport, Guid("6D5140C1-7436-11CE-8034-00AA006009FA"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -171,91 +168,138 @@ namespace DesktopFences
             void Current(); void SetMode(); void GetFolder();
             void Item(int index,out IntPtr pidl);
             void ItemCount(uint flags,out int count);
-            void Items(); void Mark(); void Focus();
-            void GetItemPosition(IntPtr pidl,out Point pt);
-            void GetSpacing(out Point pt); void DefaultSpacing();
-            [PreserveSig] int GetAutoArrange();
-            void SelectItem();
-            void SelectAndPositionItems(uint count,[In,MarshalAs(UnmanagedType.LPArray,SizeParamIndex=0)] IntPtr[] ids,[In,MarshalAs(UnmanagedType.LPArray,SizeParamIndex=0)] Point[] pts,uint flags);
         }
+        [ComImport, Guid("000214E3-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface Window { void GetWindow(out IntPtr hwnd); }
+
         [DllImport("shell32.dll",CharSet=CharSet.Unicode)]
         static extern bool SHGetPathFromIDListW(IntPtr pidl,System.Text.StringBuilder path);
-        static Folder Open()
+        [DllImport("user32.dll",CharSet=CharSet.Unicode)]
+        static extern IntPtr FindWindowEx(IntPtr parent,IntPtr after,string name,string title);
+        [DllImport("user32.dll")]
+        static extern uint GetWindowThreadProcessId(IntPtr h,out uint process);
+        delegate void Heard(IntPtr hook,uint what,IntPtr h,int part,int child,uint thread,uint time);
+        [DllImport("user32.dll")]
+        static extern IntPtr SetWinEventHook(uint first,uint final,IntPtr module,Heard heard,uint process,uint thread,uint flags);
+        [DllImport("user32.dll")]
+        static extern bool UnhookWinEvent(IntPtr hook);
+
+        // Raised when Explorer draws an icon again, for example after F5 or when a program saves by replacing a file.
+        public static event Action Drawn;
+        static IntPtr list,hook;
+        static readonly Heard heard=delegate(IntPtr source,uint what,IntPtr h,int part,int child,uint thread,uint time){
+            if(h==list&&Drawn!=null)Drawn();
+        };
+
+        static void Free(object com){if(com!=null&&Marshal.IsComObject(com))Marshal.ReleaseComObject(com);}
+        static object FindDesktop()
         {
-            dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
-            object loc=0,root=null;
-            int hwnd=0;
-            object desk=shell.Windows().FindWindowSW(ref loc,ref root,8,out hwnd,1);
-            Browser browser;
-            Guid sid=new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837"),iid=typeof(Browser).GUID;
-            ((Services)desk).QueryService(ref sid,ref iid,out browser);
-            object view;
-            browser.QueryActiveShellView(out view);
-            return (Folder)view;
+            object shell=null,windows=null,desk=null;
+            Browser browser=null;
+            try{
+                shell=Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+                windows=((dynamic)shell).Windows();
+                object loc=0,root=null,view;
+                int hwnd=0;
+                desk=((dynamic)windows).FindWindowSW(ref loc,ref root,8,out hwnd,1);
+                if(desk==null)throw new COMException("The desktop is not ready.");
+                Guid sid=new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837"),iid=typeof(Browser).GUID;
+                ((Services)desk).QueryService(ref sid,ref iid,out browser);
+                browser.QueryActiveShellView(out view);
+                return view;
+            }finally{Free(browser);Free(desk);Free(windows);Free(shell);}
         }
-        static void Scan(Folder folder,Action<string,Point,IntPtr> visit)
+        static bool Listen(object view)
         {
-            int n;
-            folder.ItemCount(2,out n);
-            var path=new System.Text.StringBuilder(512);
-            for(int i=0;i<n;i++){
-                IntPtr id;
-                folder.Item(i,out id);
-                try{
-                    Point pt;
-                    folder.GetItemPosition(id,out pt);
-                    string name=SHGetPathFromIDListW(id,path)?path.ToString():"";
-                    visit(name,pt,id);
-                }finally{Marshal.FreeCoTaskMem(id);}
+            IntPtr host;
+            ((Window)view).GetWindow(out host);
+            IntPtr now=FindWindowEx(host,IntPtr.Zero,"SysListView32",null);
+            if(now==list)return false;
+            Ignore();
+            if(now==IntPtr.Zero)return true;
+            uint process,thread=GetWindowThreadProcessId(now,out process);
+            list=now;
+            hook=SetWinEventHook(0x8000,0x8000,IntPtr.Zero,heard,process,thread,0);
+            return true;
+        }
+        public static void Ignore()
+        {
+            if(hook!=IntPtr.Zero)UnhookWinEvent(hook);
+            hook=list=IntPtr.Zero;
+        }
+        // The files Explorer is showing on the desktop. "fresh" is set when it has just built a new desktop.
+        public static HashSet<string> Shown(out bool fresh)
+        {
+            object view=FindDesktop();
+            try{
+                fresh=Listen(view);
+                var folder=(Folder)view;
+                var result=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var path=new System.Text.StringBuilder(260);
+                int n;
+                folder.ItemCount(2,out n);
+                for(int i=0;i<n;i++){
+                    IntPtr id;
+                    folder.Item(i,out id);
+                    try{if(SHGetPathFromIDListW(id,path))result.Add(path.ToString());}
+                    finally{Marshal.FreeCoTaskMem(id);}
+                }
+                return result;
+            }finally{Free(view);}
+        }
+        // Each message is delivered on its own (0x1000). Windows merges a burst into one "read the folder again".
+        // Folders also use the plain delete event, which leaves windows opened inside them alone.
+        public static void Conceal(IEnumerable<string> paths)
+        {
+            foreach(string path in paths)Native.SHChangeNotify(0x4,0x1005,path,IntPtr.Zero);
+        }
+        public static void Reveal(IEnumerable<string> paths)
+        {
+            foreach(string path in paths){
+                if(Directory.Exists(path))Native.SHChangeNotify(0x8,0x1005,path,IntPtr.Zero);
+                else if(File.Exists(path))Native.SHChangeNotify(0x2,0x1005,path,IntPtr.Zero);
             }
         }
-        public static Dictionary<string,Point> Snapshot()
+        // Makes Explorer read the whole folder again, which brings every icon back.
+        public static void Reread(string folder){Native.SHChangeNotify(0x1000,0x1005,folder,IntPtr.Zero);}
+        // An Explorer window already open on the desktop folder hears the same message, so let it read the folder again.
+        public static void RefreshWindows()
         {
-            var result=new Dictionary<string,Point>(StringComparer.OrdinalIgnoreCase);
-            var view=Open();
-            Scan(view,delegate(string name,Point p,IntPtr id){if(name.Length>0)result[name]=p;});
-            return result;
-        }
-        public static string Check(){
-            var v=Open();Point spacing;v.GetSpacing(out spacing);
-            return "auto="+v.GetAutoArrange()+" spacing="+spacing;
-        }
-        [DllImport("shell32.dll")] static extern IntPtr ILClone(IntPtr id);
-        public static void Restore(List<IconSpot> pending)
-        {
-            if(pending.Count==0)return;
-            Folder view=Open();
-            if(view.GetAutoArrange()!=1)return;
-            var ids=new Dictionary<string,IntPtr>(StringComparer.OrdinalIgnoreCase);
-            var occupied=new List<Point>();
-            var moves=new List<IconSpot>();
-            Point spacing;
-            view.GetSpacing(out spacing);
+            object shell=null,windows=null;
             try{
-                Scan(view,delegate(string name,Point pt,IntPtr id){
-                    IconSpot spot=pending.Find(s=>s.Matches(name));
-                    if(spot==null){occupied.Add(pt);return;}
-                    if(spot.X==pt.X && spot.Y==pt.Y){pending.Remove(spot);occupied.Add(pt);return;}
-                    ids[name]=ILClone(id);
-                    moves.Add(spot);
-                });
-                var keys=new List<IntPtr>();
-                var targets=new List<Point>();
-                foreach(IconSpot spot in moves){
-                    Point pt=new Point(spot.X,spot.Y);
-                    if(occupied.Any(o=>Math.Abs(o.X-pt.X)<spacing.X/2 && Math.Abs(o.Y-pt.Y)<spacing.Y/2))continue;
-                    if(ids[spot.Path]==IntPtr.Zero)continue;
-                    keys.Add(ids[spot.Path]);
-                    targets.Add(pt);
-                    occupied.Add(pt);
+                shell=Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+                windows=((dynamic)shell).Windows();
+                foreach(object window in (System.Collections.IEnumerable)windows){
+                    try{if(Desk.Same((string)((dynamic)window).Document.Folder.Self.Path,Desk.Dir))((dynamic)window).Refresh();}
+                    catch(Exception ex){System.Diagnostics.Debug.WriteLine(ex);}
+                    finally{Free(window);}
                 }
-                if(keys.Count>0)view.SelectAndPositionItems((uint)keys.Count,keys.ToArray(),targets.ToArray(),0x80);
-            }finally{foreach(var id in ids.Values)Marshal.FreeCoTaskMem(id);}
+            }finally{Free(windows);Free(shell);}
         }
+
         [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h,int cmd);
+        [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
+        [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr h,uint kind);
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
         [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,System.Text.StringBuilder name,int length);
+        static bool IsDesktop(IntPtr h)
+        {
+            var name=new System.Text.StringBuilder(80);
+            GetClassName(h,name,80);
+            return name.ToString()=="Progman"||name.ToString()=="WorkerW";
+        }
+        [DllImport("oleacc.dll")]
+        static extern int AccessibleObjectFromPoint(Point p,[MarshalAs(UnmanagedType.IUnknown)] out object found,[MarshalAs(UnmanagedType.Struct)] out object child);
+        static bool OnIcon(Point p)
+        {
+            object found=null,child;
+            try{return AccessibleObjectFromPoint(p,out found,out child)==0&&child is int&&(int)child>0;}
+            catch(Exception){return false;}
+            finally{Free(found);}
+        }
+        // An empty spot of the desktop. Icons such as a folder or the recycle bin take a drop themselves.
+        public static bool Under(Point p){return IsDesktop(GetAncestor(WindowFromPoint(p),2))&&!OnIcon(p);}
         static IntPtr last;
         static bool desktop;
         public static void Follow(IEnumerable<Form> frames)
@@ -263,9 +307,7 @@ namespace DesktopFences
             IntPtr h=GetForegroundWindow();
             if(h!=last){
                 last=h;
-                var name=new System.Text.StringBuilder(80);
-                GetClassName(h,name,80);
-                desktop=name.ToString()=="Progman"||name.ToString()=="WorkerW";
+                desktop=IsDesktop(h);
             }
             if(!desktop||h==IntPtr.Zero)return;
             foreach(Form f in frames){
@@ -282,14 +324,278 @@ namespace DesktopFences
         }
     }
 
-    [DataContract]
-    public class IconSpot
+    // Which desktop entries belong to which frame. The files themselves stay in the desktop folder.
+    static class Desk
     {
-        [DataMember] public string Path;
-        [DataMember] public int X;
-        [DataMember] public int Y;
-        [DataMember] public bool Returning;
-        public bool Matches(string path){return string.Equals(Path,path,StringComparison.OrdinalIgnoreCase);}
+        public static string Dir=Locate();
+        public static string Shared=Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory,Environment.SpecialFolderOption.DoNotVerify);
+        static string Locate(){return Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory,Environment.SpecialFolderOption.DoNotVerify);}
+        static readonly TimeSpan Grace=TimeSpan.FromMinutes(2);
+
+        sealed class Rename{public string From,To;public DateTime At;}
+        static readonly List<Rename> renames=new List<Rename>();
+        static readonly Dictionary<string,DateTime> missing=new Dictionary<string,DateTime>(StringComparer.OrdinalIgnoreCase);
+        static readonly List<FileSystemWatcher> watchers=new List<FileSystemWatcher>();
+        static readonly System.Windows.Forms.Timer settle=new System.Windows.Forms.Timer{Interval=200};
+        static readonly System.Windows.Forms.Timer redraw=new System.Windows.Forms.Timer{Interval=30};
+        static Dictionary<string,int> tries=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
+        static readonly List<string> none=new List<string>();
+        static int calm,beat;
+        static bool waiting,dirty,hid;
+        static Control window;
+        public static bool Same(string a,string b){return a!=null&&b!=null&&string.Equals(a.TrimEnd('\\'),b.TrimEnd('\\'),StringComparison.OrdinalIgnoreCase);}
+        public static bool Exists(string path){return File.Exists(path)||Directory.Exists(path);}
+        // Entries are kept by name. Only icons from the shared public desktop need their full path.
+        public static string Full(string item){return Path.Combine(Dir,item);}
+        static string Key(string path){return Same(Path.GetDirectoryName(path),Dir)?Path.GetFileName(path):path;}
+        public static bool Holds(string path)
+        {
+            string parent=Path.GetDirectoryName(path);
+            return Same(parent,Dir)||Same(parent,Shared);
+        }
+        public static bool Valid(string item)
+        {
+            try{return !string.IsNullOrWhiteSpace(item)&&Holds(Full(item));}
+            catch(Exception){return false;}
+        }
+
+        public static void Assign(FrameModel frame,string path)
+        {
+            Unassign(path);
+            frame.Items.Add(Key(path));
+        }
+        public static void Unassign(string path)
+        {
+            string key=Key(path);
+            foreach(FrameModel f in App.Config.Frames)f.Items.RemoveAll(i=>Same(i,key));
+            missing.Remove(key);
+        }
+        public static List<string> Paths(FrameModel frame)
+        {
+            return frame.Items.Select(Full).Where(Exists).Concat(Leftovers(frame)).ToList();
+        }
+
+        // Versions before 1.2 moved files into private folders next to the settings.
+        static string OldFolder(FrameModel frame){return Path.Combine(Store.Root(),"frames",frame.Id);}
+        static bool IsJunk(string path)
+        {
+            string name=Path.GetFileName(path);
+            return Same(name,"desktop.ini")||Same(name,"Thumbs.db")||name.StartsWith("~$");
+        }
+        public static List<string> Leftovers(FrameModel frame)
+        {
+            string old=OldFolder(frame);
+            return Directory.Exists(old)?Directory.GetFileSystemEntries(old).Where(p=>!IsJunk(p)).ToList():new List<string>();
+        }
+        // Put those files back on the desktop and keep them in the same frame. A file that is open elsewhere
+        // stays where it is, remains visible in its frame, and is tried again later. An emptied folder is
+        // removed on the next start, so a program still saving to the old path does not fail.
+        public static void Migrate(bool starting)
+        {
+            var moved=new List<string>();
+            waiting=false;
+            foreach(FrameModel frame in App.Config.Frames){
+                string old=OldFolder(frame);
+                try{
+                    if(!Directory.Exists(old)||!Same(Path.GetPathRoot(old),Path.GetPathRoot(Dir)))continue;
+                    if(starting&&!Directory.EnumerateFileSystemEntries(old).Any()){Directory.Delete(old);continue;}
+                    foreach(string path in Leftovers(frame)){
+                        try{
+                            string now=Files.MoveToDesktop(path);
+                            Assign(frame,now);
+                            moved.Add(now);
+                        }
+                        catch(Exception ex){waiting=true;System.Diagnostics.Debug.WriteLine(ex);}
+                    }
+                }catch(Exception ex){System.Diagnostics.Debug.WriteLine(ex);}
+            }
+            if(moved.Count==0)return;
+            App.SaveSettings();
+            Send(moved,none);
+        }
+
+        public static void Start(Control ui)
+        {
+            IntPtr handle=ui.Handle; // folder events are raised on the thread of this window
+            window=ui;
+            settle.Tick+=delegate{settle.Stop();Settle();};
+            redraw.Tick+=delegate{redraw.Stop();Sync(false);};
+            DesktopView.Drawn+=delegate{calm=0;redraw.Start();};
+            Watch();
+            Settle();
+        }
+        static void Watch()
+        {
+            foreach(FileSystemWatcher old in watchers)old.Dispose();
+            watchers.Clear();
+            foreach(string dir in new[]{Dir,Shared}){
+                try{
+                    var w=new FileSystemWatcher(dir);
+                    w.NotifyFilter=NotifyFilters.FileName|NotifyFilters.DirectoryName;
+                    w.SynchronizingObject=window;
+                    w.Created+=delegate(object sender,FileSystemEventArgs e){Arrived(e.FullPath);};
+                    w.Deleted+=delegate{Changed();};
+                    w.Renamed+=delegate(object sender,RenamedEventArgs e){
+                        renames.Add(new Rename{From=e.OldFullPath,To=e.FullPath,At=DateTime.UtcNow});
+                        Arrived(e.FullPath);
+                    };
+                    w.Error+=delegate{
+                        try{w.EnableRaisingEvents=false;w.EnableRaisingEvents=true;}
+                        catch(Exception ex){System.Diagnostics.Debug.WriteLine(ex);}
+                        Changed();
+                    };
+                    w.EnableRaisingEvents=true;
+                    watchers.Add(w);
+                }catch(Exception ex){System.Diagnostics.Debug.WriteLine(ex);}
+            }
+        }
+        // The desktop folder can move while the program runs, for example when OneDrive takes it over.
+        // Entries are kept by name, so they only have to be looked up in the new place.
+        static bool Moved()
+        {
+            string now=Locate();
+            if(now.Length==0||Same(now,Dir))return false;
+            Dir=now;
+            missing.Clear();
+            Watch();
+            return true;
+        }
+        // Without the frames nobody would see these files, so hand every icon back to the desktop.
+        public static void Stop()
+        {
+            foreach(FileSystemWatcher w in watchers)w.Dispose();
+            watchers.Clear();
+            settle.Stop();redraw.Stop();
+            DesktopView.Ignore();
+            DesktopView.Reread(Dir);
+            DesktopView.Reread(Shared);
+        }
+        static HashSet<string> Grouped(){return new HashSet<string>(App.Config.Frames.SelectMany(f=>f.Items).Select(Full),StringComparer.OrdinalIgnoreCase);}
+        static void Changed(){calm=0;settle.Stop();settle.Start();}
+        // Programs often save by replacing the file. Explorer needs a moment before it draws the new one,
+        // so a message sent right now keeps a grouped icon from flashing up.
+        static void Arrived(string path)
+        {
+            FrameModel frame=App.Config.Frames.Find(f=>f.Items.Any(i=>Same(i,Key(path))));
+            if(frame!=null){
+                Assign(frame,path); // the name may have changed between upper and lower case
+                Send(new List<string>{path},none);
+            }
+            Changed();
+        }
+
+        // Follow renames, and forget an entry once its file has been gone for a while. The delay matters:
+        // many programs save by removing the old file and putting a new one in its place.
+        public static void Settle()
+        {
+            bool changed=false,online=Directory.Exists(Dir);
+            DateTime now=DateTime.UtcNow;
+            var renamed=new List<string>();
+            foreach(FrameModel frame in App.Config.Frames){
+                foreach(string item in frame.Items.ToArray()){
+                    string path=Full(item);
+                    if(Exists(path)){missing.Remove(item);continue;}
+                    foreach(Rename r in renames)if(Same(r.From,path))path=r.To;
+                    if(!Same(path,Full(item))&&Exists(path)&&Holds(path)&&!App.Config.Frames.Any(f=>f.Items.Any(i=>Same(Full(i),path)))){
+                        frame.Items.Add(Key(path));
+                        renamed.Add(path);
+                        changed=true;
+                    }
+                    DateTime since;
+                    if(!missing.TryGetValue(item,out since))missing[item]=now;
+                    else if(online&&now-since>Grace){
+                        frame.Items.Remove(item);
+                        missing.Remove(item);
+                        changed=true;
+                    }
+                }
+            }
+            renames.RemoveAll(r=>now-r.At>TimeSpan.FromSeconds(10));
+            if(changed)App.RequestSave();
+            if(renamed.Count>0)Send(renamed,none);
+            App.ReloadFrames();
+            redraw.Start();
+        }
+
+        // An open Office document has a hidden "~$" companion. Keep it out of sight together with the document.
+        static bool IsCompanion(string path,ICollection<string> grouped)
+        {
+            string name=Path.GetFileName(path);
+            if(!name.StartsWith("~$")&&!name.StartsWith(".~"))return false;
+            string rest=name.Substring(2);
+            return rest.Length>0&&grouped.Select(Path.GetFileName).Any(n=>n.EndsWith(rest,StringComparison.OrdinalIgnoreCase)&&n.Length-rest.Length<=2);
+        }
+        // Hand icons back to the desktop.
+        public static void Reveal(List<string> paths)
+        {
+            Send(none,paths);
+            redraw.Start();
+        }
+        static void Send(List<string> hide,List<string> show)
+        {
+            calm=0;
+            dirty=true;
+            hid|=hide.Count>0;
+            DesktopView.Conceal(hide);
+            DesktopView.Reveal(show);
+        }
+        // Compare the screen with the disk: files that are not drawn, and icons whose file is gone.
+        static void Compare(HashSet<string> shown,HashSet<string> grouped,List<string> lost,List<string> gone)
+        {
+            foreach(string dir in new[]{Dir,Shared}){
+                if(!Directory.Exists(dir))continue; // offline, so there is nothing to compare with
+                var disk=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach(FileSystemInfo i in new DirectoryInfo(dir).GetFileSystemInfos()){
+                    disk.Add(i.FullName);
+                    if((i.Attributes&(FileAttributes.Hidden|FileAttributes.System))==0&&!grouped.Contains(i.FullName)&&!shown.Contains(i.FullName))lost.Add(i.FullName);
+                }
+                gone.AddRange(shown.Where(p=>Same(Path.GetDirectoryName(p),dir)&&!grouped.Contains(p)&&!disk.Contains(p)));
+            }
+        }
+        // The one rule: the desktop shows what is in the desktop folder, except what is in a frame.
+        // For about a second after one of our messages Explorer misses every other change in that folder.
+        // So once things have calmed down, a full pass compares everything and repeats what got lost.
+        static void Sync(bool full)
+        {
+            HashSet<string> grouped=Grouped();
+            if(App.Exiting||grouped.Count==0&&!dirty)return;
+            try{
+                bool fresh,settled=calm>=Calm;
+                HashSet<string> shown=DesktopView.Shown(out fresh);
+                if(fresh){full=false;calm=0;} // let Explorer fill a new desktop first
+                List<string> hide=shown.Where(p=>grouped.Contains(p)||IsCompanion(p,grouped)).ToList(),show=new List<string>();
+                if(full){
+                    Compare(shown,grouped,show,hide);
+                    var again=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
+                    foreach(string p in hide.Concat(show)){
+                        int n;
+                        tries.TryGetValue(p,out n);
+                        again[p]=n+1;
+                    }
+                    tries=again;
+                    hide.RemoveAll(p=>tries[p]>4); // leave alone what Explorer keeps refusing
+                    show.RemoveAll(p=>tries[p]>4);
+                }
+                if(hide.Count+show.Count>0){Send(hide,show);return;}
+                if(!full||!settled)return;
+                dirty=false;
+                if(hid)DesktopView.RefreshWindows();
+                hid=false;
+            }catch(Exception ex){beat=16;System.Diagnostics.Debug.WriteLine(ex);} // Explorer is starting or busy: again in a second
+        }
+        const int Calm=6;
+        // Runs four times a second. The full pass comes 1.5 s after the last change, and at least every
+        // five seconds in case Explorer restarted, or ten while changes keep coming in.
+        public static void Tick()
+        {
+            calm++;beat++;
+            if(calm!=Calm&&beat<(calm>Calm?20:40))return;
+            beat=0;
+            bool moved=Moved(),retry=waiting;
+            if(retry)Migrate(false);
+            if(moved||retry||missing.Count>0)Settle();
+            Sync(true);
+        }
     }
 
     static class Files
@@ -299,11 +605,6 @@ namespace DesktopFences
             try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path){UseShellExecute=true});}
             catch(Exception ex){MessageBox.Show(owner,ex.Message,"无法打开");}
         }
-        public static void NotifyDesktop()
-        {
-            Native.SHChangeNotify(0x08000000, 0x1000, IntPtr.Zero, IntPtr.Zero);
-        }
-
         public static string UniqueDestination(string folder, string fileName)
         {
             string dest = Path.Combine(folder, fileName);
@@ -319,51 +620,32 @@ namespace DesktopFences
             throw new IOException("重名太多");
         }
 
-        public static bool SameFolder(string path, string folder)
+        // A frame only groups what is on the desktop, so anything dropped from elsewhere goes there first.
+        public static string MoveToDesktop(string source)
         {
-            string full = Path.GetFullPath(path).TrimEnd('\\');
-            string dest = Path.GetFullPath(folder).TrimEnd('\\');
-            if (full.Equals(dest, StringComparison.OrdinalIgnoreCase)) return true;
-            if (dest.StartsWith(full + "\\", StringComparison.OrdinalIgnoreCase)) return true;
-            string parent = Path.GetDirectoryName(full);
-            return parent != null && parent.TrimEnd('\\').Equals(dest, StringComparison.OrdinalIgnoreCase);
+            string from=Path.GetFullPath(source).TrimEnd('\\');
+            if(!Desk.Exists(from))throw new FileNotFoundException("文件已移动或不存在",source);
+            if((Desk.Dir.TrimEnd('\\')+"\\").StartsWith(from+"\\",StringComparison.OrdinalIgnoreCase))throw new IOException("不能移动桌面文件夹本身");
+            string dest=UniqueDestination(Desk.Dir,Path.GetFileName(from));
+            if(Directory.Exists(from))Directory.Move(from,dest);
+            else File.Move(from,dest);
+            return dest;
         }
 
-        static int attempts;
-        public static void Schedule(){attempts=16;}
-        public static void RestoreTick()
+        [DllImport("shell32.dll",CharSet=CharSet.Unicode)] static extern IntPtr ILCreateFromPathW(string path);
+        [DllImport("shell32.dll")] static extern IntPtr ILFindLastID(IntPtr id);
+        [DllImport("shell32.dll")] static extern int SHOpenFolderAndSelectItems(IntPtr folder,uint count,[In,MarshalAs(UnmanagedType.LPArray)] IntPtr[] items,uint flags);
+        // Open the desktop folder with the files of one frame selected.
+        public static void ShowInFolder(Form owner,IEnumerable<string> paths)
         {
-            if(attempts<=0)return;
-            var spots=App.Config.Positions;
-            if(spots==null||!spots.Any(s=>s.Returning)){attempts=0;return;}
-            var pending=spots.Where(s=>s.Returning).ToList();
-            attempts--;
-            try{DesktopView.Restore(pending);}catch(COMException){}catch(Exception ex){System.Diagnostics.Debug.WriteLine(ex);}
-            if(spots.RemoveAll(s=>s.Returning && (attempts==0||!pending.Contains(s)))>0)App.RequestSave();
-        }
-
-        public static bool MoveInto(string source, string folder, Dictionary<string,Point> snapshot=null)
-        {
-            if (!File.Exists(source) && !Directory.Exists(source)) throw new FileNotFoundException("文件已移动或不存在",source);
-            if (SameFolder(source, folder)) return false;
-            string name = Path.GetFileName(source.TrimEnd('\\'));
-            string dest = UniqueDestination(folder, name);
-            var spots=App.Config.Positions;
-            if(spots==null)spots=App.Config.Positions=new List<IconSpot>();
-            IconSpot spot=spots.Find(s=>s.Matches(source));
-            Point pt;
-            if(snapshot!=null && snapshot.TryGetValue(source,out pt))spot=new IconSpot{X=pt.X,Y=pt.Y};
-            if (Directory.Exists(source)) Directory.Move(source, dest);
-            else File.Move(source, dest);
-            spots.RemoveAll(s=>s.Matches(source)||s.Matches(dest));
-            if(spot!=null){
-                spot.Path=dest;
-                spot.Returning=string.Equals(folder,Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),StringComparison.OrdinalIgnoreCase);
-                spots.Add(spot);
-                if(spot.Returning)Schedule();
-                App.RequestSave();
+            List<IntPtr> ids=paths.Where(p=>Desk.Same(Path.GetDirectoryName(p),Desk.Dir)).Select(ILCreateFromPathW).Where(i=>i!=IntPtr.Zero).ToList();
+            IntPtr folder=ILCreateFromPathW(Desk.Dir);
+            try{
+                if(ids.Count==0||folder==IntPtr.Zero||SHOpenFolderAndSelectItems(folder,(uint)ids.Count,ids.Select(ILFindLastID).ToArray(),0)!=0)Open(owner,Desk.Dir);
+            }finally{
+                foreach(IntPtr id in ids)Marshal.FreeCoTaskMem(id);
+                Marshal.FreeCoTaskMem(folder);
             }
-            return true;
         }
 
         public static Bitmap LoadIcon(string path)
@@ -465,7 +747,6 @@ namespace DesktopFences
         public static void Start()
         {
             Config = Store.Load();
-            Files.Schedule();
             Config.Autostart = Startup.IsEnabled();
             told = Config.ToldTray;
             saveTimer = new System.Windows.Forms.Timer();
@@ -473,17 +754,14 @@ namespace DesktopFences
             saveTimer.Tick += delegate {saveTimer.Stop();SaveSettings();};
             Home = new HomeForm();
             ApplyTopmost();
-            foreach (FrameModel model in Config.Frames.ToArray())
-            {
-                if (string.IsNullOrEmpty(model.Id)) continue;
-                Store.FrameFolder(model.Id);
-                Open(model, false);
-            }
+            Desk.Migrate(true);
+            foreach (FrameModel model in Config.Frames.ToArray()) Open(model, false);
             BuildTray();
+            Desk.Start(Home);
         }
 
         static bool warned;
-        static void SaveSettings(){
+        public static void SaveSettings(){
             try{Store.Save(Config);warned=false;}
             catch(Exception ex){
                 if(!warned){
@@ -536,7 +814,6 @@ namespace DesktopFences
                 }
                 if(model.Y==y)break;
             }
-            Store.FrameFolder(model.Id);
             Config.Frames.Add(model);
             SaveSettings();
             FrameForm form = Open(model, true);
@@ -553,16 +830,41 @@ namespace DesktopFences
             return form;
         }
 
-        public static void RemoveFrame(string id)
+        public static void ReloadFrames(){foreach(FrameForm frame in frames.ToArray())frame.Reload();}
+        // Put dropped entries into a frame. Returns how many could not be taken in.
+        public static int Collect(FrameModel frame, string[] paths)
         {
-            for (int i = Config.Frames.Count - 1; i >= 0; i--)
-            {
-                if (Config.Frames[i].Id == id) Config.Frames.RemoveAt(i);
+            int failed=0;
+            foreach(string path in paths){
+                try{
+                    string file=Path.GetFullPath(path).TrimEnd('\\');
+                    Desk.Assign(frame,Desk.Holds(file)?file:Files.MoveToDesktop(file));
+                }catch(Exception ex){failed++;System.Diagnostics.Debug.WriteLine(ex);}
             }
+            RequestSave();
+            Desk.Settle();
+            return failed;
+        }
+        public static void Release(Form owner,string path)
+        {
+            try{
+                if(Desk.Holds(path)){Desk.Unassign(path);Desk.Reveal(new List<string>{path});}
+                else Files.MoveToDesktop(path);
+            }catch(Exception ex){MessageBox.Show(owner,ex.Message,"桌面分区");}
+            RequestSave();
+            Desk.Settle();
+        }
+        public static void Dissolve(FrameModel frame)
+        {
+            foreach(string path in Desk.Leftovers(frame))Files.MoveToDesktop(path);
+            List<string> back=frame.Items.Select(Desk.Full).ToList();
+            back.ForEach(Desk.Unassign);
+            Config.Frames.Remove(frame);
             SaveSettings();
+            Desk.Reveal(back);
         }
 
-        public static void Tick(){DesktopView.Follow(frames);Files.RestoreTick();}
+        public static void Tick(){DesktopView.Follow(frames);Desk.Tick();}
         public static void ShowAll()
         {
             foreach(FrameForm frame in frames){
@@ -593,6 +895,7 @@ namespace DesktopFences
             Exiting = true;
             try { Store.Save(Config); } catch { }
             foreach (FrameForm frame in frames.ToArray()) frame.ForceClose();
+            try { Desk.Stop(); } catch { }
             if (tray != null)
             {
                 tray.Visible = false;
@@ -745,7 +1048,7 @@ namespace DesktopFences
                 TextRenderer.DrawText(g,Text,f,new Point(21,19),Palette.Text);
             if(!remove)HomeForm.Box(g,Palette.Surface,23,56,288,44,9);
             else using(var f=new Font("Microsoft YaHei UI",14,GraphicsUnit.Pixel))
-                TextRenderer.DrawText(g,"「"+name+"」中的文件将移回桌面。\n遇到同名文件会保留两份。",f,new Rectangle(22,53,292,69),Palette.Quiet,TextFormatFlags.WordBreak|TextFormatFlags.NoPrefix);
+                TextRenderer.DrawText(g,"「"+name+"」里的图标会回到桌面。\n文件一直在桌面文件夹里，不会移动或删除。",f,new Rectangle(22,53,292,69),Palette.Quiet,TextFormatFlags.WordBreak|TextFormatFlags.NoPrefix);
         }
         public static string Ask(Form owner,string name,bool remove){
             using(var f=new FramePrompt(name,remove)){
@@ -860,7 +1163,7 @@ namespace DesktopFences
             Box(g,Color.FromArgb(65,muted),28,297,320,1,1);
             T(g,"固定在最前",28,319,14,ink);
 #if PORTABLE
-            T(g,"绿色版  ·  数据保存在程序旁的 Data 目录",28,363,13,muted);
+            T(g,"绿色版  ·  设置保存在程序旁的 Data 目录",28,363,13,muted);
             Toggle(g,318,cfg.Topmost);
 #else
             T(g,"开机自动启动",28,363,14,ink);
@@ -1060,14 +1363,11 @@ namespace DesktopFences
     class FrameForm : Form
     {
         FrameModel model;
-        string folder;
         Panel header;
         Label title;
         Label countLabel;
         TileViewport flow;
         Label empty;
-        FileSystemWatcher watcher;
-        System.Windows.Forms.Timer refreshTimer;
         bool dead;
         bool hot;
         bool loaded;
@@ -1076,7 +1376,6 @@ namespace DesktopFences
         {
             this.model = model;
             HandleCreated+=delegate {SmoothCorners(Handle);};
-            folder = Store.FrameFolder(model.Id);
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             ShowInTaskbar = false;
@@ -1141,25 +1440,6 @@ namespace DesktopFences
             DragLeave += OnDragLeave;
             DragDrop += OnDragDrop;
 
-            refreshTimer = new System.Windows.Forms.Timer();
-            refreshTimer.Interval = 200;
-            refreshTimer.Tick += delegate { refreshTimer.Stop(); Reload(); };
-
-            watcher = new FileSystemWatcher(folder);
-            watcher.Filter = "*";
-            watcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName;
-            watcher.SynchronizingObject = this;
-            watcher.Created += delegate { refreshTimer.Stop(); refreshTimer.Start(); };
-            watcher.Deleted += delegate { refreshTimer.Stop(); refreshTimer.Start(); };
-            watcher.Renamed += delegate(object sender,RenamedEventArgs e){
-                if(App.Config.Positions!=null){
-                    var record=App.Config.Positions.Find(s=>s.Matches(e.OldFullPath));
-                    if(record!=null){record.Path=e.FullPath;App.RequestSave();}
-                }
-                refreshTimer.Stop();refreshTimer.Start();
-            };
-            watcher.Error+=delegate{refreshTimer.Stop();refreshTimer.Start();};
-            watcher.EnableRaisingEvents = true;
             foreach(Control c in new Control[]{this,header,title,countLabel,empty,flow})
                 c.MouseUp+=delegate(object sender,MouseEventArgs e){if(e.Button==MouseButtons.Right)ShowMenu(null);};
             countLabel.MouseDown+=BeginDrag;
@@ -1211,7 +1491,7 @@ namespace DesktopFences
         void ShowMenu(Control anchor)
         {
             ContextMenuStrip menu = MenuSkin.Make();
-            menu.Items.Add("打开文件夹",null,delegate {Files.Open(this,folder);});
+            menu.Items.Add("打开文件夹",null,delegate {Files.ShowInFolder(this,Desk.Paths(model));});
             menu.Items.Add("重命名",null,delegate { Rename(); });
             menu.Items.Add(new ToolStripSeparator());
             var align=new ToolStripMenuItem("图标对齐");
@@ -1261,43 +1541,33 @@ namespace DesktopFences
         void Dissolve()
         {
             if(FramePrompt.Ask(this,model.Name,true)==null)return;
-            try{
-                string desk=Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-                foreach(string entry in Directory.GetFileSystemEntries(folder))
-                    if(!Files.MoveInto(entry,desk))throw new IOException("文件未能移回桌面");
-                watcher.EnableRaisingEvents=false;
-                Directory.Delete(folder,false);
-            }catch(Exception ex){
-                watcher.EnableRaisingEvents=true;
-                Reload();
+            try{App.Dissolve(model);}
+            catch(Exception ex){
+                Desk.Settle();
                 MessageBox.Show(this,"分区已保留，请检查剩余文件。\n"+ex.Message);
                 return;
             }
             dead=true;
-            App.RemoveFrame(model.Id);
             App.Home.Invalidate();
             Close();
         }
-        void Reload()
+        string shown;
+        public void Reload()
         {
+            if (FileTile.Dragging) return; // the tile in hand has to survive until the drop is done
             List<FileSystemInfo> items = new List<FileSystemInfo>();
-            try
-            {
-                DirectoryInfo info = new DirectoryInfo(folder);
-                foreach (FileSystemInfo item in info.GetFileSystemInfos())
-                {
-                    if ((item.Attributes & FileAttributes.Hidden)!=0 && (item.Name.Equals("desktop.ini",StringComparison.OrdinalIgnoreCase)||item.Name.Equals("Thumbs.db",StringComparison.OrdinalIgnoreCase)||item.Name.StartsWith("~$"))) continue;
-                    items.Add(item);
-                }
-            }
-            catch { }
+            foreach (string path in Desk.Paths(model))
+                items.Add(Directory.Exists(path) ? (FileSystemInfo)new DirectoryInfo(path) : new FileInfo(path));
             items.Sort(delegate(FileSystemInfo a, FileSystemInfo b)
             {
-                bool ad = (a.Attributes & FileAttributes.Directory) != 0;
-                bool bd = (b.Attributes & FileAttributes.Directory) != 0;
+                bool ad = a is DirectoryInfo;
+                bool bd = b is DirectoryInfo;
                 if (ad != bd) return ad ? -1 : 1;
                 return string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase);
             });
+            string now = string.Join("|", items.Select(i => i.FullName));
+            if (now == shown) return;
+            shown = now;
 
             flow.SuspendLayout();
             while (flow.Controls.Count > 0)
@@ -1483,25 +1753,13 @@ namespace DesktopFences
         {
             hot = false;
             Invalidate();
-            if((e.AllowedEffect & DragDropEffects.Move)==0){e.Effect=DragDropEffects.None;return;}
             string[] paths = e.Data.GetData(DataFormats.FileDrop) as string[];
-            if (paths == null) return;
-            Dictionary<string,Point> snapshot=null;
-            try{snapshot=DesktopView.Snapshot();}catch(Exception ex){System.Diagnostics.Debug.WriteLine(ex);}
-            int failed = 0;
-            foreach (string path in paths)
-            {
-                try
-                {
-                    if (!Files.MoveInto(path, folder,snapshot)) continue;
-                }
-                catch
-                {
-                    failed++;
-                }
-            }
-            if(failed>0)MessageBox.Show(this,failed+" 个文件未能移入，请检查原位置。");
-            Reload();
+            bool allowed = (e.AllowedEffect & DragDropEffects.Move) != 0;
+            // Never answer "moved": the source would then be free to delete its original, and desktop files stay where they are.
+            e.Effect = DragDropEffects.None;
+            if (paths == null || !allowed) return;
+            int failed = App.Collect(model, paths);
+            if (failed > 0) BeginInvoke((Action)delegate { MessageBox.Show(this, failed + " 个文件未能移入，请检查原位置。"); });
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -1534,17 +1792,6 @@ namespace DesktopFences
             
             if (flow != null && empty != null) ArrangeTiles();
             Invalidate();
-        }
-
-        protected override void OnFormClosed(FormClosedEventArgs e)
-        {
-            if (watcher != null)
-            {
-                watcher.EnableRaisingEvents = false;
-                watcher.Dispose();
-            }
-            if (refreshTimer != null) refreshTimer.Dispose();
-            base.OnFormClosed(e);
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -1652,6 +1899,7 @@ namespace DesktopFences
             pressAt = e.Location;
         }
 
+        public static bool Dragging;
         void OnMove(object sender, MouseEventArgs e)
         {
             if (!pressed || e.Button != MouseButtons.Left) return;
@@ -1659,8 +1907,26 @@ namespace DesktopFences
             pressed = false;
             var data=new DataObject();
             data.SetData(DataFormats.FileDrop,new string[]{FullPath});
-            DoDragDrop(data,DragDropEffects.Move);
+            // The file already is in the desktop folder, so a drop on the desktop just takes it out of the frame.
+            bool release=false;
+            QueryContinueDragEventHandler watch=delegate(object source,QueryContinueDragEventArgs q){
+                if(q.Action!=DragAction.Drop||!DesktopView.Under(Cursor.Position))return;
+                q.Action=DragAction.Cancel;
+                release=true;
+            };
+            GiveFeedbackEventHandler point=delegate(object source,GiveFeedbackEventArgs f){
+                f.UseDefaultCursors=!DesktopView.Under(Cursor.Position);
+                if(!f.UseDefaultCursors)Cursor.Current=Cursors.Default;
+            };
+            QueryContinueDrag+=watch;GiveFeedback+=point;
+            Dragging=true;
+            try{DoDragDrop(data,DragDropEffects.Move);}
+            finally{Dragging=false;QueryContinueDrag-=watch;GiveFeedback-=point;}
+            if(release)Release();
+            else owner.BeginInvoke((Action)Desk.Settle);
         }
+        // This tile goes away with the release, so let its own mouse or menu event finish first.
+        void Release(){owner.BeginInvoke((Action)delegate{App.Release(owner,FullPath);});}
 
         void OnUp(object sender, MouseEventArgs e)
         {
@@ -1686,18 +1952,7 @@ namespace DesktopFences
                 catch(Exception ex){MessageBox.Show(owner,ex.Message,"无法打开文件夹");}
             });
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("移回桌面", null, delegate
-            {
-                try
-                {
-                    string desk = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
-                    Files.MoveInto(FullPath, desk);
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show(owner, ex.Message, "桌面分区");
-                }
-            });
+            menu.Items.Add("移回桌面", null, delegate { Release(); });
             menu.Show(this, PointToClient(Cursor.Position));
         }
 
