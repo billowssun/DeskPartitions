@@ -10,8 +10,8 @@
 
 两个版本任选一个。
 
-- **安装版 [DeskPartitions-v1.2.0-Setup.exe](https://github.com/billowssun/DeskPartitions/releases/download/v1.2.0/DeskPartitions-v1.2.0-Setup.exe)**　适合固定电脑和老用户。支持开始菜单、可选桌面快捷方式、开机启动和系统卸载。设置保存在 `%APPDATA%\桌面分区`。
-- **绿色版 [DeskPartitions-v1.2.0-Portable.zip](https://github.com/billowssun/DeskPartitions/releases/download/v1.2.0/DeskPartitions-v1.2.0-Portable.zip)**　完整解压到可写目录，运行 `DeskPartitions-Portable.exe`。设置保存在同级 `Data` 文件夹。绿色版不注册开机启动。
+- **安装版 [DeskPartitions-v1.2.1-Setup.exe](https://github.com/billowssun/DeskPartitions/releases/download/v1.2.1/DeskPartitions-v1.2.1-Setup.exe)**　适合固定电脑和老用户。支持开始菜单、可选桌面快捷方式、开机启动和系统卸载。设置保存在 `%APPDATA%\桌面分区`。
+- **绿色版 [DeskPartitions-v1.2.1-Portable.zip](https://github.com/billowssun/DeskPartitions/releases/download/v1.2.1/DeskPartitions-v1.2.1-Portable.zip)**　完整解压到可写目录，运行 `DeskPartitions-Portable.exe`。设置保存在同级 `Data` 文件夹。绿色版不注册开机启动。
 
 两版的分区设置各自独立，不要同时运行。安装向导为英文，应用界面为中文。下载文件未签名，可使用 SHA256SUMS.txt 校验。
 
@@ -29,7 +29,7 @@ v1.1.2 及更早的版本会把文件移进程序自己的目录。新版第一�
 1. 输入项目名，回车建立分区。把桌面上的文件或文件夹拖进框，桌面上就不再显示它的图标。双击打开，右键可移回桌面。
 2. 从其他文件夹拖进来的文件，会先移到桌面文件夹，再归进这个框。
 3. 拖动标题移动分区，拖动边角改变大小。右键空白处切换自动尺寸、设置对齐，或在桌面文件夹里选中这一组文件。
-4. 设置面板关闭后程序留在托盘。双击托盘图标重新打开，右键退出。
+4. 设置面板关闭后程序留在托盘。双击托盘图标重新打开，右键退出。面板底部可手动点击「检查更新」，发现新版本后会校验 SHA-256 并一键下载安装。
 5. 移回桌面、解散分区或退出程序后，图标回到桌面，由 Windows 安排位置。程序再次启动时重新收好。
 6. 卸载前先从托盘退出。安装版在 Windows「设置 → 应用 → 安装的应用」中卸载。绿色版先确认 `Data\frames` 里没有旧文件，再删除文件夹。桌面上的文件不受影响。
 
