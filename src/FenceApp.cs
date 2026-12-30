@@ -12,7 +12,7 @@ using System.Windows.Forms;
 using Microsoft.VisualBasic;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.2.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.2.0")]
 [assembly: System.Reflection.AssemblyProduct("DeskPartitions")]
 [assembly: System.Reflection.AssemblyTitle("桌面分区")]
 
@@ -54,6 +54,7 @@ namespace DesktopFences
         [DataMember] public int ManualWidth;
         [DataMember] public int ManualHeight;
         [DataMember] public int Alignment;
+        [DataMember] public int IconSize;
         [DataMember] public List<string> Items = new List<string>();
     }
 
@@ -110,6 +111,7 @@ namespace DesktopFences
                     if(f==null||!Guid.TryParseExact(f.Id,"N",out id))throw new InvalidDataException();
                     if(string.IsNullOrWhiteSpace(f.Name))f.Name="未命名分区";
                     if(f.Alignment<0||f.Alignment>8)f.Alignment=0;
+                    if(f.IconSize!=32&&f.IconSize!=48&&f.IconSize!=64&&f.IconSize!=80)f.IconSize=32;
                     f.Items=(f.Items??new List<string>()).Where(i=>Desk.Valid(i)&&seen.Add(i)).ToList();
                 }
                 cfg.Color=Files.ToHex(Files.Parse(cfg.Color,Color.FromArgb(244,241,234)));
@@ -646,6 +648,84 @@ namespace DesktopFences
                 foreach(IntPtr id in ids)Marshal.FreeCoTaskMem(id);
                 Marshal.FreeCoTaskMem(folder);
             }
+        }
+
+        [StructLayout(LayoutKind.Sequential)] struct SIZE { public int cx, cy; public SIZE(int w, int h) { cx = w; cy = h; } }
+        [StructLayout(LayoutKind.Sequential)] struct BITMAP { public int bmType, bmWidth, bmHeight, bmWidthBytes; public ushort bmPlanes, bmBitsPixel; public IntPtr bmBits; }
+        [ComImport, Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellItemImageFactory { [PreserveSig] int GetImage(SIZE size, int flags, out IntPtr phbm); }
+        [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
+        static extern int SHCreateItemFromParsingName(string path, IntPtr pbc, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IShellItemImageFactory factory);
+        [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr hObject);
+        [DllImport("gdi32.dll")] static extern int GetObject(IntPtr hObject, int cbBuffer, ref BITMAP bm);
+        [DllImport("gdi32.dll")] static extern int GetDIBits(IntPtr hdc, IntPtr hbmp, uint start, uint lines, IntPtr bits, ref BITMAPINFO bmi, uint usage);
+        [StructLayout(LayoutKind.Sequential)] struct BITMAPINFOHEADER {
+            public uint biSize; public int biWidth, biHeight; public ushort biPlanes, biBitCount;
+            public uint biCompression, biSizeImage; public int biXPelsPerMeter, biYPelsPerMeter; public uint biClrUsed, biClrImportant;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct BITMAPINFO { public BITMAPINFOHEADER bmiHeader; public uint bmiColors; }
+        [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+        static bool DesktopIconsOnly()
+        {
+            try {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", false)) {
+                    if (key != null) { object v = key.GetValue("IconsOnly"); if (v is int && (int)v == 1) return true; }
+                }
+            } catch { }
+            return false;
+        }
+
+        static Bitmap BitmapFromHBitmapAlpha(IntPtr hbm)
+        {
+            BITMAP bm = new BITMAP();
+            if (GetObject(hbm, Marshal.SizeOf(typeof(BITMAP)), ref bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0)
+                return Image.FromHbitmap(hbm);
+            int w = bm.bmWidth, h = bm.bmHeight;
+            var dst = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            var data = dst.LockBits(new Rectangle(0, 0, w, h), System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            IntPtr hdc = GetDC(IntPtr.Zero);
+            try {
+                var bmi = new BITMAPINFO();
+                bmi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+                bmi.bmiHeader.biWidth = w;
+                bmi.bmiHeader.biHeight = -h;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = 0;
+                if (GetDIBits(hdc, hbm, 0, (uint)h, data.Scan0, ref bmi, 0) == 0) {
+                    dst.UnlockBits(data);
+                    dst.Dispose();
+                    return Image.FromHbitmap(hbm);
+                }
+            } finally {
+                ReleaseDC(IntPtr.Zero, hdc);
+            }
+            dst.UnlockBits(data);
+            return dst;
+        }
+
+        // Load thumbnail preview or icon matching Windows Explorer's desktop view.
+        public static Bitmap LoadPreview(string path, int displaySize)
+        {
+            int px = Math.Min(256, Math.Max(64, displaySize * 2));
+            int flags = DesktopIconsOnly() ? 0x4 : 0x0; // SIIGBF_ICONONLY : SIIGBF_RESIZETOFIT
+            IShellItemImageFactory factory = null;
+            IntPtr hbm = IntPtr.Zero;
+            try {
+                Guid iid = new Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b");
+                if (SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out factory) == 0 && factory != null) {
+                    if (factory.GetImage(new SIZE(px, px), flags, out hbm) == 0 && hbm != IntPtr.Zero)
+                        return BitmapFromHBitmapAlpha(hbm);
+                }
+            } catch (Exception ex) {
+                System.Diagnostics.Debug.WriteLine(ex);
+            } finally {
+                if (hbm != IntPtr.Zero) DeleteObject(hbm);
+                if (factory != null && Marshal.IsComObject(factory)) Marshal.ReleaseComObject(factory);
+            }
+            return LoadIcon(path);
         }
 
         public static Bitmap LoadIcon(string path)
@@ -1716,6 +1796,25 @@ namespace DesktopFences
             align.DropDownItems.Add(new ToolStripControlHost(grid){AutoSize=false,Size=grid.Size,Margin=Padding.Empty,Padding=Padding.Empty});
             
             menu.Items.Add(align);
+            var sizeMenu = new ToolStripMenuItem("图标大小");
+            var sizePopup = new ToolStripDropDownMenu { ShowImageMargin = false, ShowCheckMargin = true, Padding = Padding.Empty };
+            Palette.Round(sizePopup); sizePopup.Renderer = new MenuSkin(); sizeMenu.DropDown = sizePopup;
+            int currentSize = NormalizeIconSize(model.IconSize);
+            int[] sizes = new int[] { 32, 48, 64, 80 };
+            string[] labels = new string[] { "小 (32)", "中 (48)", "大 (64)", "特大 (80)" };
+            for (int i = 0; i < sizes.Length; i++) {
+                int s = sizes[i];
+                var item = new ToolStripMenuItem(labels[i]);
+                item.Checked = (s == currentSize);
+                item.Click += delegate {
+                    model.IconSize = s;
+                    App.RequestSave();
+                    shown = null;
+                    Reload();
+                };
+                sizePopup.Items.Add(item);
+            }
+            menu.Items.Add(sizeMenu);
             var fit = new ToolStripMenuItem("自动适应大小");
             fit.Checked = model.ManualWidth == 0;
             fit.Click += delegate {
@@ -1774,7 +1873,7 @@ namespace DesktopFences
                 if (ad != bd) return ad ? -1 : 1;
                 return string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase);
             });
-            string now = string.Join("|", items.Select(i => i.FullName));
+            string now = string.Join("|", items.Select(i => i.FullName + ":" + (i is FileInfo ? ((FileInfo)i).LastWriteTimeUtc.Ticks.ToString() : "d")));
             if (now == shown) return;
             shown = now;
 
@@ -1787,7 +1886,7 @@ namespace DesktopFences
             }
             foreach (FileSystemInfo item in items)
             {
-                flow.Controls.Add(new FileTile(item, this));
+                flow.Controls.Add(new FileTile(item, this, NormalizeIconSize(model.IconSize)));
             }
             flow.ResumeLayout(false);
             countLabel.Text = items.Count.ToString();
@@ -1796,13 +1895,24 @@ namespace DesktopFences
             Fit(items.Count);
         }
 
-        const int TileWidth=94, TileHeight=78, ChromeHeight=44;
+        public static int NormalizeIconSize(int size)
+        {
+            if (size == 48 || size == 64 || size == 80) return size;
+            return 32;
+        }
+        static int TileWidthFor(int iconSize) { return iconSize == 32 ? 94 : iconSize + 52; }
+        static int TileHeightFor(int iconSize) { return iconSize == 32 ? 78 : iconSize + 48; }
+        const int ChromeHeight = 44;
         void Fit(int count)
         {
-            int rows=Math.Max(1,(count+3)/4);
-            int width=Math.Max(194,18+Math.Min(4,count)*TileWidth);
-            if(rows>4) width+=TileViewport.Rail;
-            int height=count==0 ? 140 : ChromeHeight+Math.Min(4,rows)*TileHeight+2;
+            int iconSize = NormalizeIconSize(model.IconSize);
+            int tileW = TileWidthFor(iconSize), tileH = TileHeightFor(iconSize);
+            int colsAuto = iconSize >= 64 ? 3 : 4;
+            int rows = Math.Max(1, (count + colsAuto - 1) / colsAuto);
+            int width = Math.Max(194, 18 + Math.Min(colsAuto, count) * tileW);
+            int maxRows = iconSize >= 64 ? 3 : 4;
+            if (rows > maxRows) width += TileViewport.Rail;
+            int height = count == 0 ? 140 : ChromeHeight + Math.Min(maxRows, rows) * tileH + 2;
             if(model.ManualWidth>0 && model.ManualHeight>0){
                 width=model.ManualWidth;
                 height=model.ManualHeight;
@@ -1815,6 +1925,8 @@ namespace DesktopFences
 
         void ArrangeTiles()
         {
+            int iconSize = NormalizeIconSize(model.IconSize);
+            int tileW = TileWidthFor(iconSize), tileH = TileHeightFor(iconSize);
             int w=ClientSize.Width-Padding.Horizontal;
             int n=flow.Controls.Count;
             bool showCount=w>=218;
@@ -1822,23 +1934,23 @@ namespace DesktopFences
             countLabel.Left=w-62;
             title.Width=Math.Max(20,w-(showCount?80:46));
             foreach(Button b in header.Controls.OfType<Button>()) b.Left=w-26;
-            int cols=Math.Max(1,w/TileWidth);
+            int cols=Math.Max(1,w/tileW);
             int h=ClientSize.Height-ChromeHeight;
-            if(((n+cols-1)/cols)*TileHeight>h){
+            if(((n+cols-1)/cols)*tileH>h){
                 w-=TileViewport.Rail;
-                cols=Math.Max(1,w/TileWidth);
+                cols=Math.Max(1,w/tileW);
             }
             int rows=(n+cols-1)/cols;
             int alignment=Math.Max(0,Math.Min(8,model.Alignment));
-            int y=Math.Max(0,h-rows*TileHeight)*(alignment/3)/2;
+            int y=Math.Max(0,h-rows*tileH)*(alignment/3)/2;
             flow.SuspendLayout();
-            flow.SetRange(rows*TileHeight,h);
+            flow.SetRange(rows*tileH,h);
             for(int i=0;i<n;i++){
                 int row=i/cols;
                 int used=Math.Min(cols,n-row*cols);
-                int x=(w-used*TileWidth)*(alignment%3)/2;
-                flow.Controls[i].Location=new Point(x+2+(i%cols)*TileWidth,
-                    y+row*TileHeight-flow.Offset);
+                int x=(w-used*tileW)*(alignment%3)/2;
+                flow.Controls[i].Location=new Point(x+2+(i%cols)*tileW,
+                    y+row*tileH-flow.Offset);
             }
             
             flow.ResumeLayout(true);
@@ -2048,20 +2160,22 @@ namespace DesktopFences
         Point pressAt;
         FrameForm owner;
 
-        public FileTile(FileSystemInfo item, FrameForm owner)
+        public FileTile(FileSystemInfo item, FrameForm owner, int iconSize)
         {
             this.owner = owner;
             FullPath = item.FullName;
-            Width = 90;
-            Height = 78;
+            int tileW = iconSize == 32 ? 90 : iconSize + 48;
+            int tileH = iconSize == 32 ? 78 : iconSize + 48;
+            Width = tileW;
+            Height = tileH;
             Margin = new Padding(2,0,2,0);
             Cursor = Cursors.Hand;
             BackColor = Color.Transparent;
 
             PictureBox picture = new PictureBox();
-            picture.SetBounds(29, 4, 32, 32);
+            picture.SetBounds((tileW - iconSize) / 2, 4, iconSize, iconSize);
             picture.SizeMode = PictureBoxSizeMode.Zoom;
-            bitmap = Files.LoadIcon(item.FullName);
+            bitmap = Files.LoadPreview(item.FullName, iconSize);
             picture.Image = bitmap;
             picture.BackColor = Color.Transparent;
             Controls.Add(picture);
@@ -2069,7 +2183,7 @@ namespace DesktopFences
             Label label = new Label();
             string text = item.Extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase) ? Path.GetFileNameWithoutExtension(item.Name) : item.Name;
             label.Text = text;
-            label.SetBounds(2, 38, 86, 36);
+            label.SetBounds(2, iconSize + 6, tileW - 4, 38);
             label.TextAlign = ContentAlignment.TopCenter;
             label.AutoEllipsis = true;
             label.UseMnemonic=false; label.Font = new Font("Microsoft YaHei UI", 12,GraphicsUnit.Pixel);
