@@ -12,7 +12,7 @@ using System.Windows.Forms;
 using Microsoft.VisualBasic;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.2.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.2.3.0")]
 [assembly: System.Reflection.AssemblyProduct("DeskPartitions")]
 [assembly: System.Reflection.AssemblyTitle("桌面分区")]
 
@@ -1649,6 +1649,29 @@ namespace DesktopFences
         }
     }
 
+    sealed class MenuDots : Button
+    {
+        public MenuDots(){
+            SetStyle(ControlStyles.Selectable, false);
+            TabStop = false;
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            FlatAppearance.BorderColor = Color.FromArgb(0, 255, 255, 255);
+            FlatAppearance.MouseDownBackColor = Color.Transparent;
+            Cursor = Cursors.Hand;
+        }
+        protected override bool ShowFocusCues { get { return false; } }
+        protected override void OnPaint(PaintEventArgs e){
+            using(var bg=new SolidBrush(BackColor))e.Graphics.FillRectangle(bg,ClientRectangle);
+            if(ClientRectangle.Contains(PointToClient(Cursor.Position))){
+                e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+                HomeForm.Box(e.Graphics,FlatAppearance.MouseOverBackColor,1,1,Width-2,Height-2,6);
+            }
+            e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
+            using(var b=new SolidBrush(ForeColor))for(int i=0;i<3;i++)e.Graphics.FillEllipse(b,6+i*6,12,3,3);
+        }
+    }
+
     class FrameForm : Form
     {
         FrameModel model;
@@ -1695,8 +1718,8 @@ namespace DesktopFences
             countLabel.TextAlign = ContentAlignment.MiddleRight;
             header.Controls.Add(countLabel);
 
-            Button menu = new Button();
-            menu.Text = ""; menu.Paint+=delegate(object sender,PaintEventArgs e){e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;using(var b=new SolidBrush(menu.ForeColor))for(int i=0;i<3;i++)e.Graphics.FillEllipse(b,6+i*6,12,3,3);}; menu.Font=new Font("Segoe UI",12,GraphicsUnit.Pixel);
+            Button menu = new MenuDots();
+            menu.Text = "";
             menu.SetBounds(258, 2, 26, 26);
             menu.FlatStyle = FlatStyle.Flat;
             menu.FlatAppearance.BorderSize = 0;
@@ -1808,6 +1831,8 @@ namespace DesktopFences
                 item.Checked = (s == currentSize);
                 item.Click += delegate {
                     model.IconSize = s;
+                    model.ManualWidth = 0;
+                    model.ManualHeight = 0;
                     App.RequestSave();
                     shown = null;
                     Reload();
