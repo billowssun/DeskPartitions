@@ -10,8 +10,8 @@
 
 两个版本任选一个。
 
-- **安装版 [DeskPartitions-v1.2.2-Setup.exe](https://github.com/billowssun/DeskPartitions/releases/download/v1.2.2/DeskPartitions-v1.2.2-Setup.exe)**　适合固定电脑和老用户。支持开始菜单、可选桌面快捷方式、开机启动和系统卸载。设置保存在 `%APPDATA%\桌面分区`。
-- **绿色版 [DeskPartitions-v1.2.2-Portable.zip](https://github.com/billowssun/DeskPartitions/releases/download/v1.2.2/DeskPartitions-v1.2.2-Portable.zip)**　完整解压到可写目录，运行 `DeskPartitions-Portable.exe`。设置保存在同级 `Data` 文件夹。绿色版不注册开机启动。
+- **安装版 [DeskPartitions-v1.2.3-Setup.exe](https://github.com/billowssun/DeskPartitions/releases/download/v1.2.3/DeskPartitions-v1.2.3-Setup.exe)**　适合固定电脑和老用户。支持开始菜单、可选桌面快捷方式、开机启动和系统卸载。设置保存在 `%APPDATA%\桌面分区`。
+- **绿色版 [DeskPartitions-v1.2.3-Portable.zip](https://github.com/billowssun/DeskPartitions/releases/download/v1.2.3/DeskPartitions-v1.2.3-Portable.zip)**　完整解压到可写目录，运行 `DeskPartitions-Portable.exe`。设置保存在同级 `Data` 文件夹。绿色版不注册开机启动。
 
 两版的分区设置各自独立，不要同时运行。安装向导为英文，应用界面为中文。下载文件未签名，可使用 SHA256SUMS.txt 校验。
 
