@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -12,7 +12,7 @@ using System.Windows.Forms;
 using Microsoft.VisualBasic;
 using Microsoft.Win32;
 
-[assembly: System.Reflection.AssemblyVersion("1.2.3.0")]
+[assembly: System.Reflection.AssemblyVersion("1.3.0.0")]
 [assembly: System.Reflection.AssemblyProduct("DeskPartitions")]
 [assembly: System.Reflection.AssemblyTitle("桌面分区")]
 
@@ -111,7 +111,7 @@ namespace DesktopFences
                     if(f==null||!Guid.TryParseExact(f.Id,"N",out id))throw new InvalidDataException();
                     if(string.IsNullOrWhiteSpace(f.Name))f.Name="未命名分区";
                     if(f.Alignment<0||f.Alignment>8)f.Alignment=0;
-                    if(f.IconSize!=32&&f.IconSize!=48&&f.IconSize!=64&&f.IconSize!=80)f.IconSize=32;
+                    if(f.IconSize!=0&&(f.IconSize<24||f.IconSize>128))f.IconSize=0;
                     f.Items=(f.Items??new List<string>()).Where(i=>Desk.Valid(i)&&seen.Add(i)).ToList();
                 }
                 cfg.Color=Files.ToHex(Files.Parse(cfg.Color,Color.FromArgb(244,241,234)));
@@ -188,9 +188,13 @@ namespace DesktopFences
 
         // Raised when Explorer draws an icon again, for example after F5 or when a program saves by replacing a file.
         public static event Action Drawn;
-        static IntPtr list,hook;
+        public static event Action Foreground;
+        static IntPtr list,hook,fgHook;
         static readonly Heard heard=delegate(IntPtr source,uint what,IntPtr h,int part,int child,uint thread,uint time){
             if(h==list&&Drawn!=null)Drawn();
+        };
+        static readonly Heard fgHeard=delegate(IntPtr source,uint what,IntPtr h,int part,int child,uint thread,uint time){
+            if(h!=IntPtr.Zero&&IsDesktop(h)&&Foreground!=null)Foreground();
         };
 
         static void Free(object com){if(com!=null&&Marshal.IsComObject(com))Marshal.ReleaseComObject(com);}
@@ -222,12 +226,14 @@ namespace DesktopFences
             uint process,thread=GetWindowThreadProcessId(now,out process);
             list=now;
             hook=SetWinEventHook(0x8000,0x8000,IntPtr.Zero,heard,process,thread,0);
+            if(fgHook==IntPtr.Zero)fgHook=SetWinEventHook(0x0003,0x0003,IntPtr.Zero,fgHeard,0,0,0);
             return true;
         }
         public static void Ignore()
         {
             if(hook!=IntPtr.Zero)UnhookWinEvent(hook);
-            hook=list=IntPtr.Zero;
+            if(fgHook!=IntPtr.Zero)UnhookWinEvent(fgHook);
+            hook=fgHook=list=IntPtr.Zero;
         }
         // The files Explorer is showing on the desktop. "fresh" is set when it has just built a new desktop.
         public static HashSet<string> Shown(out bool fresh)
@@ -304,14 +310,49 @@ namespace DesktopFences
         public static bool Under(Point p){return IsDesktop(GetAncestor(WindowFromPoint(p),2))&&!OnIcon(p);}
         static IntPtr last;
         static bool desktop;
+        [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string name,string title);
+        [DllImport("user32.dll",EntryPoint="SetWindowLongPtrW")] static extern IntPtr SetWindowLongPtr64(IntPtr h,int index,IntPtr value);
+        [DllImport("user32.dll",EntryPoint="SetWindowLongW")] static extern int SetWindowLong32(IntPtr h,int index,int value);
+        [DllImport("user32.dll")] static extern IntPtr BeginDeferWindowPos(int count);
+        [DllImport("user32.dll")] static extern IntPtr DeferWindowPos(IntPtr batch,IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
+        [DllImport("user32.dll")] static extern bool EndDeferWindowPos(IntPtr batch);
+        static void SetOwner(IntPtr h,IntPtr owner){
+            if(IntPtr.Size==8)SetWindowLongPtr64(h,-8,owner);
+            else SetWindowLong32(h,-8,owner.ToInt32());
+        }
+        public static IntPtr DesktopHost(){
+            IntPtr prog=FindWindow("Progman",null);
+            if(prog!=IntPtr.Zero&&FindWindowEx(prog,IntPtr.Zero,"SHELLDLL_DefView",null)!=IntPtr.Zero)return prog;
+            IntPtr w=IntPtr.Zero;
+            while((w=FindWindowEx(IntPtr.Zero,w,"WorkerW",null))!=IntPtr.Zero)
+                if(FindWindowEx(w,IntPtr.Zero,"SHELLDLL_DefView",null)!=IntPtr.Zero)return w;
+            return prog;
+        }
+        // Make the desktop window the Win32 owner of each frame so the window manager
+        // keeps frames above the desktop in the same DWM frame (zero flicker on desktop click and Win+D).
+        public static void Pin(Form f,bool enable){
+            if(f==null||f.IsDisposed||!f.IsHandleCreated)return;
+            IntPtr want=enable?DesktopHost():IntPtr.Zero;
+            if(enable&&want==IntPtr.Zero)return;
+            if(GetWindow(f.Handle,4)!=want)SetOwner(f.Handle,want);
+        }
         public static void Follow(IEnumerable<Form> frames)
         {
+            if(App.Config.Topmost)return;
+            IntPtr host=DesktopHost();
+            if(host!=IntPtr.Zero){
+                foreach(Form f in frames){
+                    if(f.IsDisposed||!f.IsHandleCreated)continue;
+                    if(GetWindow(f.Handle,4)!=host)SetOwner(f.Handle,host);
+                }
+            }
             IntPtr h=GetForegroundWindow();
             if(h!=last){
                 last=h;
                 desktop=IsDesktop(h);
             }
             if(!desktop||h==IntPtr.Zero)return;
+            var lift=new List<IntPtr>();
             foreach(Form f in frames){
                 if(!f.Visible||f.IsDisposed)continue;
                 IntPtr current=f.Handle;
@@ -319,10 +360,17 @@ namespace DesktopFences
                     current=GetWindow(current,3);
                     if(current==IntPtr.Zero)break;
                     if(current!=h)continue;
-                    SetWindowPos(f.Handle,GetWindow(h,3),0,0,0,0,0x0013|0x0200);
+                    lift.Add(f.Handle);
                     break;
                 }
             }
+            if(lift.Count==0)return;
+            IntPtr above=GetWindow(h,3);
+            if(lift.Count==1){SetWindowPos(lift[0],above,0,0,0,0,0x0013|0x0200);return;}
+            IntPtr batch=BeginDeferWindowPos(lift.Count);
+            if(batch==IntPtr.Zero)return;
+            foreach(IntPtr fh in lift)batch=DeferWindowPos(batch,fh,above,0,0,0,0,0x0013|0x0200);
+            if(batch!=IntPtr.Zero)EndDeferWindowPos(batch);
         }
     }
 
@@ -423,6 +471,7 @@ namespace DesktopFences
             settle.Tick+=delegate{settle.Stop();Settle();};
             redraw.Tick+=delegate{redraw.Stop();Sync(false);};
             DesktopView.Drawn+=delegate{calm=0;redraw.Start();};
+            DesktopView.Foreground+=delegate{App.FollowDesktop();};
             Watch();
             Settle();
         }
@@ -667,6 +716,22 @@ namespace DesktopFences
         [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
         [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
 
+        public static int DesktopIconSize()
+        {
+            try {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\Shell\Bags\1\Desktop", false)) {
+                    if (key != null) {
+                        object v = key.GetValue("IconSize");
+                        if (v is int) {
+                            int sz = (int)v;
+                            if (sz >= 24 && sz <= 128) return sz;
+                        }
+                    }
+                }
+            } catch { }
+            return 48;
+        }
+
         static bool DesktopIconsOnly()
         {
             try {
@@ -867,7 +932,7 @@ namespace DesktopFences
         public static void ApplyTopmost()
         {
             if (Home != null) Home.TopMost = Config.Topmost;
-            foreach (FrameForm frame in frames) frame.TopMost = Config.Topmost;
+            foreach (FrameForm frame in frames) { frame.TopMost = Config.Topmost; DesktopView.Pin(frame, !Config.Topmost); }
             RequestSave();
         }
 
@@ -906,6 +971,7 @@ namespace DesktopFences
             frames.Add(form);
             form.FormClosed += delegate { frames.Remove(form); };
             form.Show();
+            if (!Config.Topmost) DesktopView.Pin(form, true);
             if (created) form.Activate();
             return form;
         }
@@ -945,6 +1011,7 @@ namespace DesktopFences
         }
 
         public static void Tick(){DesktopView.Follow(frames);Desk.Tick();}
+        public static void FollowDesktop(){DesktopView.Follow(frames);}
         public static void RefreshHome(){if(Home!=null&&!Home.IsDisposed)Home.Invalidate();}
         public static void ShowAll()
         {
@@ -1036,13 +1103,14 @@ namespace DesktopFences
                 case "在文件夹中显示": case "打开文件夹": return "\uE8B7";
                 case "重命名": return "\uE70F";
                 case "图标对齐": return "\uECA5";
+                case "图标大小": return "\uE8E9";
                 case "自动适应大小": return "\uE740";
                 case "解散分区": return "\uE738";
                 case "移回桌面": return "\uE7F4";
                 case "打开": return "\uE8A7";
                 case "开机自动启动": return "\uE916";
                 case "退出": return "\uE7E8";
-                default: return "\uE713";
+                default: return name.StartsWith("跟随桌面") ? "\uE7F4" : "\uE713";
             }
         }
         public static ContextMenuStrip Make(bool tray=false){
@@ -1133,6 +1201,23 @@ namespace DesktopFences
         }
         public static string Ask(Form owner,string name,bool remove){
             using(var f=new FramePrompt(name,remove)){
+                var area=Screen.FromControl(owner).WorkingArea;
+                f.Left=Math.Max(area.Left,Math.Min(area.Right-f.Width,owner.Left+(owner.Width-f.Width)/2));
+                f.Top=Math.Max(area.Top,Math.Min(area.Bottom-f.Height,owner.Top+(owner.Height-f.Height)/2));
+                f.TopMost=owner.TopMost;
+                return f.ShowDialog(owner)==DialogResult.OK?f.field.Text.Trim():null;
+            }
+        }
+        public static string AskFileName(Form owner,string current,bool isFolder){
+            using(var f=new FramePrompt(current,false)){
+                f.Text=isFolder?"重命名文件夹":"重命名文件";
+                f.field.MaxLength=240;
+                f.Shown+=delegate{
+                    f.field.Focus();
+                    int dot=isFolder?-1:current.LastIndexOf('.');
+                    if(dot>0)f.field.Select(0,dot);
+                    else f.field.SelectAll();
+                };
                 var area=Screen.FromControl(owner).WorkingArea;
                 f.Left=Math.Max(area.Left,Math.Min(area.Right-f.Width,owner.Left+(owner.Width-f.Width)/2));
                 f.Top=Math.Max(area.Top,Math.Min(area.Bottom-f.Height,owner.Top+(owner.Height-f.Height)/2));
@@ -1450,7 +1535,8 @@ namespace DesktopFences
             Toggle(g,318,cfg.Topmost);Toggle(g,362,cfg.Autostart);
 #endif
             Box(g,Color.FromArgb(45,muted),28,404,320,1,1);
-            T(g,Updater.Status,28,419,12,Updater.HasUpdate?teal:muted);
+            using(var f=new Font("Microsoft YaHei UI",12,GraphicsUnit.Pixel))
+                TextRenderer.DrawText(g,Updater.Status,f,new Rectangle(28,414,218,24),Updater.HasUpdate?teal:muted,TextFormatFlags.Left|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.SingleLine|TextFormatFlags.NoPadding);
             string action=Updater.Action;
             if(action.Length>0){
                 using(var f=new Font("Microsoft YaHei UI",12,Updater.HasUpdate?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel))
@@ -1661,6 +1747,8 @@ namespace DesktopFences
             Cursor = Cursors.Hand;
         }
         protected override bool ShowFocusCues { get { return false; } }
+        protected override void OnMouseEnter(EventArgs e) { Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { Invalidate(); base.OnMouseLeave(e); }
         protected override void OnPaint(PaintEventArgs e){
             using(var bg=new SolidBrush(BackColor))e.Graphics.FillRectangle(bg,ClientRectangle);
             if(ClientRectangle.Contains(PointToClient(Cursor.Position))){
@@ -1820,15 +1908,28 @@ namespace DesktopFences
             
             menu.Items.Add(align);
             var sizeMenu = new ToolStripMenuItem("图标大小");
-            var sizePopup = new ToolStripDropDownMenu { ShowImageMargin = false, ShowCheckMargin = true, Padding = Padding.Empty };
+            var sizePopup = new ToolStripDropDownMenu { ShowImageMargin = false, ShowCheckMargin = false, Padding = Padding.Empty };
             Palette.Round(sizePopup); sizePopup.Renderer = new MenuSkin(); sizeMenu.DropDown = sizePopup;
-            int currentSize = NormalizeIconSize(model.IconSize);
+            int deskSize = Files.DesktopIconSize();
+            int currentSize = model.IconSize;
+            var autoItem = new ToolStripMenuItem("跟随桌面 (" + deskSize + ")");
+            autoItem.Checked = (currentSize <= 0);
+            autoItem.Click += delegate {
+                model.IconSize = 0;
+                model.ManualWidth = 0;
+                model.ManualHeight = 0;
+                App.RequestSave();
+                shown = null;
+                Reload();
+            };
+            sizePopup.Items.Add(autoItem);
+            sizePopup.Items.Add(new ToolStripSeparator());
             int[] sizes = new int[] { 32, 48, 64, 80 };
             string[] labels = new string[] { "小 (32)", "中 (48)", "大 (64)", "特大 (80)" };
             for (int i = 0; i < sizes.Length; i++) {
                 int s = sizes[i];
                 var item = new ToolStripMenuItem(labels[i]);
-                item.Checked = (s == currentSize);
+                item.Checked = (currentSize == s);
                 item.Click += delegate {
                     model.IconSize = s;
                     model.ManualWidth = 0;
@@ -1922,11 +2023,13 @@ namespace DesktopFences
 
         public static int NormalizeIconSize(int size)
         {
-            if (size == 48 || size == 64 || size == 80) return size;
-            return 32;
+            if (size <= 0) return Files.DesktopIconSize();
+            if (size < 24) return 24;
+            if (size > 128) return 128;
+            return size;
         }
-        static int TileWidthFor(int iconSize) { return iconSize == 32 ? 94 : iconSize + 52; }
-        static int TileHeightFor(int iconSize) { return iconSize == 32 ? 78 : iconSize + 48; }
+        static int TileWidthFor(int iconSize) { return (iconSize <= 32 ? 90 : iconSize + 44) + 4; }
+        static int TileHeightFor(int iconSize) { return iconSize <= 32 ? 78 : iconSize + 46; }
         const int ChromeHeight = 44;
         void Fit(int count)
         {
@@ -2078,11 +2181,13 @@ namespace DesktopFences
                 hot = true;
                 Invalidate();
             }
+            DragGhost.Enter(Handle, e);
         }
 
         void OnDragOver(object sender, DragEventArgs e)
         {
             if ((e.AllowedEffect & DragDropEffects.Move)!=0 && e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Move;
+            DragGhost.Over(e);
         }
 
         void OnDragLeave(object sender, EventArgs e)
@@ -2093,10 +2198,12 @@ namespace DesktopFences
                 hot = false;
                 Invalidate();
             }
+            DragGhost.Leave();
         }
 
         void OnDragDrop(object sender, DragEventArgs e)
         {
+            DragGhost.Drop(e);
             hot = false;
             Invalidate();
             string[] paths = e.Data.GetData(DataFormats.FileDrop) as string[];
@@ -2184,13 +2291,14 @@ namespace DesktopFences
         bool pressed;
         Point pressAt;
         FrameForm owner;
+        int pictureSize;
 
         public FileTile(FileSystemInfo item, FrameForm owner, int iconSize)
         {
             this.owner = owner;
             FullPath = item.FullName;
-            int tileW = iconSize == 32 ? 90 : iconSize + 48;
-            int tileH = iconSize == 32 ? 78 : iconSize + 48;
+            int tileW = iconSize <= 32 ? 90 : iconSize + 44;
+            int tileH = iconSize <= 32 ? 78 : iconSize + 46;
             Width = tileW;
             Height = tileH;
             Margin = new Padding(2,0,2,0);
@@ -2200,6 +2308,7 @@ namespace DesktopFences
             PictureBox picture = new PictureBox();
             picture.SetBounds((tileW - iconSize) / 2, 4, iconSize, iconSize);
             picture.SizeMode = PictureBoxSizeMode.Zoom;
+            pictureSize = iconSize;
             bitmap = Files.LoadPreview(item.FullName, iconSize);
             picture.Image = bitmap;
             picture.BackColor = Color.Transparent;
@@ -2218,6 +2327,103 @@ namespace DesktopFences
             Hook(this);
             Hook(picture);
             Hook(label);
+            if (item is DirectoryInfo)
+            {
+                AllowDrop = true;
+                picture.AllowDrop = true;
+                label.AllowDrop = true;
+                foreach (Control c in new Control[] { this, picture, label })
+                {
+                    c.DragEnter += OnFolderDragEnter;
+                    c.DragOver += OnFolderDragOver;
+                    c.DragLeave += OnFolderDragLeave;
+                    c.DragDrop += OnFolderDragDrop;
+                }
+            }
+        }
+
+        bool CanDropIntoFolder(IDataObject data)
+        {
+            if (data == null || !data.GetDataPresent(DataFormats.FileDrop)) return false;
+            string[] paths = data.GetData(DataFormats.FileDrop) as string[];
+            if (paths == null || paths.Length == 0) return false;
+            string target = Path.GetFullPath(FullPath).TrimEnd('\\') + "\\";
+            foreach (string raw in paths)
+            {
+                try
+                {
+                    string src = Path.GetFullPath(raw).TrimEnd('\\');
+                    if (string.Equals(src + "\\", target, StringComparison.OrdinalIgnoreCase)) return false;
+                    if (target.StartsWith(src + "\\", StringComparison.OrdinalIgnoreCase)) return false;
+                }
+                catch { return false; }
+            }
+            return true;
+        }
+
+        void HighlightFolder(bool on)
+        {
+            BackColor = on ? Files.Shift(owner.BackColor, Files.IsLight(owner.BackColor) ? -22 : 28) : Color.Transparent;
+        }
+
+        void OnFolderDragEnter(object sender, DragEventArgs e)
+        {
+            if ((e.AllowedEffect & DragDropEffects.Move) != 0 && CanDropIntoFolder(e.Data))
+            {
+                e.Effect = DragDropEffects.Move;
+                HighlightFolder(true);
+            }
+            else e.Effect = DragDropEffects.None;
+            DragGhost.Enter(owner.Handle, e);
+        }
+
+        void OnFolderDragOver(object sender, DragEventArgs e)
+        {
+            if ((e.AllowedEffect & DragDropEffects.Move) != 0 && CanDropIntoFolder(e.Data))
+                e.Effect = DragDropEffects.Move;
+            else e.Effect = DragDropEffects.None;
+            DragGhost.Over(e);
+        }
+
+        void OnFolderDragLeave(object sender, EventArgs e)
+        {
+            if (!ClientRectangle.Contains(PointToClient(Cursor.Position)))
+                HighlightFolder(false);
+            DragGhost.Leave();
+        }
+
+        void OnFolderDragDrop(object sender, DragEventArgs e)
+        {
+            DragGhost.Drop(e);
+            HighlightFolder(false);
+            if (!CanDropIntoFolder(e.Data)) { DragGhost.Leave(); e.Effect = DragDropEffects.None; return; }
+            string[] paths = e.Data.GetData(DataFormats.FileDrop) as string[];
+            e.Effect = DragDropEffects.None; // we perform the move ourselves
+            int failed = 0;
+            string lastErr = null;
+            bool changed = false;
+            foreach (string raw in paths)
+            {
+                try
+                {
+                    string from = Path.GetFullPath(raw).TrimEnd('\\');
+                    if (!Desk.Exists(from)) { failed++; continue; }
+                    string dest = Files.UniqueDestination(FullPath, Path.GetFileName(from));
+                    if (Directory.Exists(from)) Directory.Move(from, dest);
+                    else File.Move(from, dest);
+                    if (Desk.Holds(from)) { Desk.Unassign(from); changed = true; }
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    lastErr = ex.Message;
+                    System.Diagnostics.Debug.WriteLine(ex);
+                }
+            }
+            if (changed) App.RequestSave();
+            if (failed > 0)
+                MessageBox.Show(owner, "有 " + failed + " 项未能移入「" + Path.GetFileName(FullPath) + "」。" + (lastErr != null ? "\n" + lastErr : ""), "桌面分区");
+            owner.BeginInvoke((Action)Desk.Settle);
         }
 
         void Hook(Control control)
@@ -2255,26 +2461,27 @@ namespace DesktopFences
             pressed = false;
             var data=new DataObject();
             data.SetData(DataFormats.FileDrop,new string[]{FullPath});
+            DragGhost.Begin(bitmap, Math.Max(48, Math.Min(96, pictureSize)));
             // The file already is in the desktop folder, so a drop on the desktop just takes it out of the frame.
             bool release=false;
-            QueryContinueDragEventHandler watch=delegate(object source,QueryContinueDragEventArgs q){
+            QueryContinueDragEventHandler watch=delegate(object source,QueryContinueDragEventArgs q){ DragGhost.Move();
                 if(q.Action!=DragAction.Drop||!DesktopView.Under(Cursor.Position))return;
                 q.Action=DragAction.Cancel;
                 release=true;
             };
-            GiveFeedbackEventHandler point=delegate(object source,GiveFeedbackEventArgs f){
+            GiveFeedbackEventHandler point=delegate(object source,GiveFeedbackEventArgs f){ DragGhost.Move();
                 f.UseDefaultCursors=!DesktopView.Under(Cursor.Position);
                 if(!f.UseDefaultCursors)Cursor.Current=Cursors.Default;
             };
             QueryContinueDrag+=watch;GiveFeedback+=point;
             Dragging=true;
             try{DoDragDrop(data,DragDropEffects.Move);}
-            finally{Dragging=false;QueryContinueDrag-=watch;GiveFeedback-=point;}
+            finally{DragGhost.End();Dragging=false;QueryContinueDrag-=watch;GiveFeedback-=point;}
             if(release)Release();
-            else owner.BeginInvoke((Action)Desk.Settle);
+            else Desk.Settle();
         }
         // This tile goes away with the release, so let its own mouse or menu event finish first.
-        void Release(){owner.BeginInvoke((Action)delegate{App.Release(owner,FullPath);});}
+        void Release(){if(!owner.IsDisposed&&owner.IsHandleCreated)owner.BeginInvoke((Action)delegate{App.Release(owner,FullPath);});}
 
         void OnUp(object sender, MouseEventArgs e)
         {
@@ -2291,8 +2498,25 @@ namespace DesktopFences
             Files.Open(owner,FullPath);
         }
 
+        void RenameItem()
+        {
+            bool isDir = Directory.Exists(FullPath);
+            string current = Path.GetFileName(FullPath);
+            string next = FramePrompt.AskFileName(owner, current, isDir);
+            if (string.IsNullOrWhiteSpace(next) || string.Equals(next, current, StringComparison.Ordinal)) return;
+            string dest = Path.Combine(Path.GetDirectoryName(FullPath), next);
+            try {
+                if (isDir) Directory.Move(FullPath, dest);
+                else File.Move(FullPath, dest);
+            } catch (Exception ex) {
+                MessageBox.Show(owner, ex.Message, "无法重命名");
+            }
+            owner.BeginInvoke((Action)Desk.Settle);
+        }
+
         void ShowMenu()
         {
+            if (ShellMenu.Show(owner, FullPath, Cursor.Position, Release, RenameItem)) return;
             ContextMenuStrip menu = MenuSkin.Make();
             menu.Items.Add("打开", null, delegate { OpenItem(); });
             menu.Items.Add("在文件夹中显示",null,delegate {
@@ -2315,6 +2539,262 @@ namespace DesktopFences
         }
     }
 
+    static class ShellMenu
+    {
+        [ComImport, Guid("000214E6-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellFolder {
+            void ParseDisplayName();
+            void EnumObjects();
+            void BindToObject();
+            void BindToStorage();
+            void CompareIDs();
+            void CreateViewObject();
+            void GetAttributesOf();
+            [PreserveSig] int GetUIObjectOf(IntPtr hwndOwner, uint cidl, [In, MarshalAs(UnmanagedType.LPArray)] IntPtr[] apidl, ref Guid riid, IntPtr rgfReserved, [MarshalAs(UnmanagedType.IUnknown)] out object ppv);
+            void GetDisplayNameOf();
+            void SetNameOf();
+        }
+        [ComImport, Guid("000214E4-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IContextMenu {
+            [PreserveSig] int QueryContextMenu(IntPtr hMenu, uint indexMenu, uint idCmdFirst, uint idCmdLast, uint uFlags);
+            [PreserveSig] int InvokeCommand(ref CMINVOKECOMMANDINFOEX pici);
+            [PreserveSig] int GetCommandString(UIntPtr idCmd, uint uType, IntPtr pReserved, IntPtr pszName, uint cchMax);
+        }
+        [ComImport, Guid("000214F4-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IContextMenu2 {
+            [PreserveSig] int QueryContextMenu(IntPtr hMenu, uint indexMenu, uint idCmdFirst, uint idCmdLast, uint uFlags);
+            [PreserveSig] int InvokeCommand(ref CMINVOKECOMMANDINFOEX pici);
+            [PreserveSig] int GetCommandString(UIntPtr idCmd, uint uType, IntPtr pReserved, IntPtr pszName, uint cchMax);
+            [PreserveSig] int HandleMenuMsg(uint uMsg, IntPtr wParam, IntPtr lParam);
+        }
+        [ComImport, Guid("BCFCE0A0-EC17-11D0-8D10-00A0C90F2719"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IContextMenu3 {
+            [PreserveSig] int QueryContextMenu(IntPtr hMenu, uint indexMenu, uint idCmdFirst, uint idCmdLast, uint uFlags);
+            [PreserveSig] int InvokeCommand(ref CMINVOKECOMMANDINFOEX pici);
+            [PreserveSig] int GetCommandString(UIntPtr idCmd, uint uType, IntPtr pReserved, IntPtr pszName, uint cchMax);
+            [PreserveSig] int HandleMenuMsg(uint uMsg, IntPtr wParam, IntPtr lParam);
+            [PreserveSig] int HandleMenuMsg2(uint uMsg, IntPtr wParam, IntPtr lParam, out IntPtr plResult);
+        }
+        [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+        struct CMINVOKECOMMANDINFOEX {
+            public int cbSize, fMask;
+            public IntPtr hwnd, lpVerb;
+            [MarshalAs(UnmanagedType.LPStr)] public string lpParameters;
+            [MarshalAs(UnmanagedType.LPStr)] public string lpDirectory;
+            public int nShow, dwHotKey;
+            public IntPtr hIcon, lpTitle, lpVerbW;
+            public string lpParametersW, lpDirectoryW, lpTitleW;
+            public Point ptInvoke;
+        }
+        [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
+        static extern int SHParseDisplayName(string name, IntPtr pbc, out IntPtr ppidl, uint sfgaoIn, out uint psfgaoOut);
+        [DllImport("shell32.dll")]
+        static extern int SHBindToParent(IntPtr pidl, ref Guid riid, [MarshalAs(UnmanagedType.Interface)] out IShellFolder ppv, out IntPtr ppidlLast);
+        [DllImport("user32.dll")] static extern IntPtr CreatePopupMenu();
+        [DllImport("user32.dll")] static extern bool DestroyMenu(IntPtr hMenu);
+        [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr hMenu);
+        [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool InsertMenu(IntPtr hMenu, uint uPosition, uint uFlags, UIntPtr uIDNewItem, string lpNewItem);
+        [DllImport("user32.dll")] static extern uint TrackPopupMenuEx(IntPtr hMenu, uint uFlags, int x, int y, IntPtr hwnd, IntPtr lptpm);
+
+        sealed class MenuHook : NativeWindow
+        {
+            public IContextMenu2 Cm2;
+            public IContextMenu3 Cm3;
+            protected override void WndProc(ref Message m)
+            {
+                if (Cm3 != null && m.Msg == 0x0120) {
+                    IntPtr res;
+                    if (Cm3.HandleMenuMsg2((uint)m.Msg, m.WParam, m.LParam, out res) == 0) { m.Result = res; return; }
+                }
+                if (m.Msg == 0x0117 || m.Msg == 0x002B || m.Msg == 0x002C) {
+                    if (Cm3 != null) { IntPtr res; if (Cm3.HandleMenuMsg2((uint)m.Msg, m.WParam, m.LParam, out res) == 0) { m.Result = res; return; } }
+                    else if (Cm2 != null && Cm2.HandleMenuMsg((uint)m.Msg, m.WParam, m.LParam) == 0) return;
+                }
+                base.WndProc(ref m);
+            }
+        }
+
+        static string GetVerb(IContextMenu cm, uint offset)
+        {
+            IntPtr buf = Marshal.AllocCoTaskMem(512);
+            try {
+                Marshal.WriteInt16(buf, 0);
+                if (cm.GetCommandString((UIntPtr)offset, 4, IntPtr.Zero, buf, 256) == 0)
+                    return Marshal.PtrToStringUni(buf) ?? "";
+            } catch { }
+            finally { Marshal.FreeCoTaskMem(buf); }
+            return "";
+        }
+
+        public static bool Show(Form owner, string path, Point screenPos, Action onRelease, Action onRename)
+        {
+            IntPtr pidl = IntPtr.Zero, hMenu = IntPtr.Zero;
+            IShellFolder folder = null;
+            object cmObj = null;
+            var hook = new MenuHook();
+            try {
+                uint attrs;
+                if (SHParseDisplayName(path, IntPtr.Zero, out pidl, 0, out attrs) != 0 || pidl == IntPtr.Zero) return false;
+                Guid iidFolder = new Guid("000214E6-0000-0000-C000-000000000046");
+                IntPtr child;
+                if (SHBindToParent(pidl, ref iidFolder, out folder, out child) != 0 || folder == null) return false;
+                Guid iidCm = new Guid("000214E4-0000-0000-C000-000000000046");
+                if (folder.GetUIObjectOf(owner.Handle, 1, new IntPtr[] { child }, ref iidCm, IntPtr.Zero, out cmObj) != 0 || cmObj == null) return false;
+
+                var cm = (IContextMenu)cmObj;
+                hook.Cm2 = cmObj as IContextMenu2;
+                hook.Cm3 = cmObj as IContextMenu3;
+                hMenu = CreatePopupMenu();
+                if (hMenu == IntPtr.Zero) return false;
+
+                uint flags = 0x00000000 | 0x00000004 | 0x00000010; // CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME
+                if ((Control.ModifierKeys & Keys.Shift) != 0) flags |= 0x00000100; // CMF_EXTENDEDVERBS
+                if (cm.QueryContextMenu(hMenu, 0, 1, 0x7FFE, flags) < 0) return false;
+
+                const uint IdRelease = 0x7FFF;
+                uint count = (uint)Math.Max(0, GetMenuItemCount(hMenu));
+                InsertMenu(hMenu, count, 0x0400 | 0x0800, UIntPtr.Zero, null); // MF_BYPOSITION | MF_SEPARATOR
+                InsertMenu(hMenu, count + 1, 0x0400 | 0x0000, (UIntPtr)IdRelease, "移回桌面");
+
+                hook.AssignHandle(owner.Handle);
+                uint cmd = TrackPopupMenuEx(hMenu, 0x0100 | 0x0002, screenPos.X, screenPos.Y, owner.Handle, IntPtr.Zero);
+                hook.ReleaseHandle();
+
+                if (cmd == IdRelease) { onRelease(); return true; }
+                if (cmd >= 1 && cmd <= 0x7FFE) {
+                    uint offset = cmd - 1;
+                    string verb = GetVerb(cm, offset);
+                    if (string.Equals(verb, "rename", StringComparison.OrdinalIgnoreCase)) { onRename(); return true; }
+                    var ici = new CMINVOKECOMMANDINFOEX();
+                    ici.cbSize = Marshal.SizeOf(typeof(CMINVOKECOMMANDINFOEX));
+                    ici.fMask = 0x00004000 | 0x20000000; // CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE
+                    ici.hwnd = owner.Handle;
+                    ici.lpVerb = (IntPtr)offset;
+                    ici.lpVerbW = (IntPtr)offset;
+                    ici.nShow = 1;
+                    ici.ptInvoke = screenPos;
+                    cm.InvokeCommand(ref ici);
+                    owner.BeginInvoke((Action)Desk.Settle);
+                }
+                return true;
+            } catch (Exception ex) {
+                System.Diagnostics.Debug.WriteLine(ex);
+                return false;
+            } finally {
+                if (hook.Handle != IntPtr.Zero) hook.ReleaseHandle();
+                if (hMenu != IntPtr.Zero) DestroyMenu(hMenu);
+                if (cmObj != null && Marshal.IsComObject(cmObj)) Marshal.ReleaseComObject(cmObj);
+                if (folder != null && Marshal.IsComObject(folder)) Marshal.ReleaseComObject(folder);
+                if (pidl != IntPtr.Zero) Marshal.FreeCoTaskMem(pidl);
+            }
+        }
+    }
+
+    // Per-pixel alpha floating icon that follows the mouse during OLE drags.
+    // WS_EX_TRANSPARENT makes all hit-testing and drops pass straight through to folders, frames, and the desktop.
+    static class DragGhost
+    {
+        [StructLayout(LayoutKind.Sequential)] struct SIZE { public int cx, cy; }
+        [StructLayout(LayoutKind.Sequential)] struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+        [DllImport("user32.dll", SetLastError=true)]
+        static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref Point pptDst, ref SIZE psize, IntPtr hdcSrc, ref Point pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);
+        [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+        [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr hDC);
+        [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hDC);
+        [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
+        [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr hObject);
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+
+        sealed class GhostForm : Form
+        {
+            public int SizePx;
+            public GhostForm(int size) {
+                SizePx = size;
+                FormBorderStyle = FormBorderStyle.None;
+                ShowInTaskbar = false;
+                StartPosition = FormStartPosition.Manual;
+                ClientSize = new Size(size, size);
+            }
+            protected override bool ShowWithoutActivation { get { return true; } }
+            protected override CreateParams CreateParams {
+                get {
+                    CreateParams cp = base.CreateParams;
+                    cp.ExStyle |= 0x80000 | 0x20 | 0x08000000 | 0x80; // LAYERED | TRANSPARENT | NOACTIVATE | TOOLWINDOW
+                    return cp;
+                }
+            }
+            public void SetBitmap(Bitmap src, Point cursor)
+            {
+                IntPtr screenDc = GetDC(IntPtr.Zero);
+                IntPtr memDc = CreateCompatibleDC(screenDc);
+                IntPtr hBmp = IntPtr.Zero, oldBmp = IntPtr.Zero;
+                try {
+                    using (var canvas = new Bitmap(SizePx, SizePx, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
+                    using (var g = Graphics.FromImage(canvas)) {
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.Clear(Color.Transparent);
+                        double ratio = Math.Min((double)SizePx / src.Width, (double)SizePx / src.Height);
+                        int dw = Math.Max(1, (int)Math.Round(src.Width * ratio));
+                        int dh = Math.Max(1, (int)Math.Round(src.Height * ratio));
+                        g.DrawImage(src, (SizePx - dw) / 2, (SizePx - dh) / 2, dw, dh);
+                        hBmp = canvas.GetHbitmap(Color.FromArgb(0));
+                    }
+                    oldBmp = SelectObject(memDc, hBmp);
+                    var dst = new Point(cursor.X - SizePx / 2, cursor.Y - SizePx / 2);
+                    var size = new SIZE { cx = SizePx, cy = SizePx };
+                    var srcPt = new Point(0, 0);
+                    var blend = new BLENDFUNCTION { BlendOp = 0, BlendFlags = 0, SourceConstantAlpha = 195, AlphaFormat = 1 };
+                    UpdateLayeredWindow(Handle, screenDc, ref dst, ref size, memDc, ref srcPt, 0, ref blend, 2);
+                } finally {
+                    if (oldBmp != IntPtr.Zero) SelectObject(memDc, oldBmp);
+                    if (hBmp != IntPtr.Zero) DeleteObject(hBmp);
+                    DeleteDC(memDc);
+                    ReleaseDC(IntPtr.Zero, screenDc);
+                }
+            }
+        }
+
+        static GhostForm current;
+        public static void Begin(Bitmap source, int size)
+        {
+            End();
+            if (source == null) return;
+            try {
+                int s = Math.Max(36, Math.Min(96, size));
+                var g = new GhostForm(s);
+                Point p = Cursor.Position;
+                g.Location = new Point(p.X - s / 2, p.Y - s / 2);
+                g.Show();
+                g.SetBitmap(source, p);
+                SetWindowPos(g.Handle, (IntPtr)(-1), p.X - s / 2, p.Y - s / 2, s, s, 0x0010 | 0x0001 | 0x0040);
+                current = g;
+            } catch (Exception ex) {
+                System.Diagnostics.Debug.WriteLine(ex);
+                End();
+            }
+        }
+        public static void Move()
+        {
+            GhostForm g = current;
+            if (g == null || g.IsDisposed || !g.IsHandleCreated) return;
+            Point p = Cursor.Position;
+            SetWindowPos(g.Handle, (IntPtr)(-1), p.X - g.SizePx / 2, p.Y - g.SizePx / 2, 0, 0, 0x0010 | 0x0001 | 0x0004);
+        }
+        public static void End()
+        {
+            GhostForm g = current;
+            current = null;
+            if (g != null && !g.IsDisposed) {
+                try { g.Close(); g.Dispose(); } catch { }
+            }
+        }
+        public static void Enter(IntPtr hwnd, DragEventArgs e) { Move(); }
+        public static void Over(DragEventArgs e) { Move(); }
+        public static void Leave() { }
+        public static void Drop(DragEventArgs e) { End(); }
+    }
     static class NativeRelease
     {
         [DllImport("user32.dll")]
